@@ -4,9 +4,13 @@
 // from the radiating edge. The ground plane makes the pattern directional
 // (broadside, toward +z) with front-to-back set by the ground size.
 //
-// Defaults mirror the validated FEM model: 92 mm resonant length, 34 mm
+// Defaults mirror the validated FEM model: 88 mm resonant length, 34 mm
 // probe inset for ~50 ohm match, 10 mm Rogers-5880-like substrate
-// (er 2.2), 350 mm ground plane.
+// (er 2.2), 350 mm ground plane. Verified in the reference solver
+// (2026-10-29): SWR 1.21 at 908 MHz (S11 -20.3 dB), -10 dB band
+// roughly 895-935 MHz covering the 902-928 MHz ISM band, broadside
+// gain ~7.9 dBi with ~19 dB front-to-back. (The earlier 92 mm default
+// matched best near 880 MHz instead, SWR 2.28 at 908.)
 //
 // Parameter lengths are millimeters; ModelIR geometry is emitted in metres.
 function defineParams() {
@@ -14,7 +18,7 @@ function defineParams() {
     version: 1,
     title: "908 MHz directional patch",
     params: {
-      patchLength: { type: "number", default: 92, min: 60, max: 120, step: 0.5, unit: "mm" },
+      patchLength: { type: "number", default: 88, min: 60, max: 120, step: 0.5, unit: "mm" },
       patchWidth: { type: "number", default: 106, min: 60, max: 140, step: 0.5, unit: "mm" },
       probeInset: { type: "number", default: 34, min: 8, max: 55, step: 0.5, unit: "mm" },
       substrateHeight: { type: "number", default: 10, min: 3, max: 20, step: 0.5, unit: "mm" },

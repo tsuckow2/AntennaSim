@@ -307,20 +307,37 @@ pub fn coax_vi(
     x: &[Complex64],
     frequency_hz: f64,
 ) -> Result<(Complex64, Complex64)> {
+    coax_vi_at_z(mesh, sys, cp, x, frequency_hz, cp.z_ref)
+}
+
+/// Voltage and current at an arbitrary plane `z` in the coax dielectric
+/// (same line integrals as [`coax_vi`], which is this function at
+/// `z = cp.z_ref`). The extraction plane matters: the reference plane
+/// sits in the evanescent near field of the feed discontinuity, so the
+/// (V, I) there mis-measure the TEM power flow — see
+/// [`deep_coax_accepted_power`].
+pub fn coax_vi_at_z(
+    mesh: &Mesh,
+    sys: &EdgeSystem,
+    cp: &CoaxPortRequest,
+    x: &[Complex64],
+    frequency_hz: f64,
+    z: f64,
+) -> Result<(Complex64, Complex64)> {
     let omega = 2.0 * PI * frequency_hz;
-    // Candidate tets around the reference plane.
+    // Candidate tets around the extraction plane.
     let mut candidates: Vec<usize> = Vec::new();
     for (ord, &tet) in sys.active_tets.iter().enumerate() {
         let g = tet_geometry(mesh, tet as usize)?;
         let c = g.centroid;
         let cheb = (c[0] - cp.center[0]).abs().max((c[1] - cp.center[1]).abs());
-        if (c[2] - cp.z_ref).abs() < 3e-3 && cheb < cp.half_diel + 2e-3 {
+        if (c[2] - z).abs() < 3e-3 && cheb < cp.half_diel + 2e-3 {
             candidates.push(ord);
         }
     }
     if candidates.is_empty() {
         return Err(Error::Mesh(
-            "coax extraction: no tets around the reference plane".to_string(),
+            "coax extraction: no tets around the extraction plane".to_string(),
         ));
     }
 
@@ -331,7 +348,7 @@ pub fn coax_vi(
     let dr = (cp.half_diel - cp.half_pin) / nv as f64;
     for k in 0..nv {
         let r = cp.half_pin + (k as f64 + 0.5) * dr;
-        let p = [cp.center[0] + r, cp.center[1], cp.z_ref];
+        let p = [cp.center[0] + r, cp.center[1], z];
         let e = eval_e(mesh, sys, &candidates, x, p)?;
         v += e[0] * dr;
     }
@@ -358,7 +375,7 @@ pub fn coax_vi(
             } else {
                 (cp.center[0] + t_hat[0] * sweep, cp.center[1] + corner[1])
             };
-            let p = [px, py, cp.z_ref];
+            let p = [px, py, z];
             let curl = eval_curl_e(mesh, sys, &candidates, x, p)?;
             let h = [
                 curl[0] * hfac,
@@ -385,6 +402,258 @@ pub fn coax_impedance(
     x: &[Complex64],
     frequency_hz: f64,
 ) -> Result<Complex64> {
+    let (zin, _) = coax_impedance_and_current(mesh, sys, cp, x, frequency_hz)?;
+    Ok(zin)
+}
+
+/// Input impedance AND reference-plane current at the reference plane:
+/// `(Zin, I)` with `Zin = V/I`. The current is needed alongside Zin
+/// wherever the accepted power is computed: on the coax path the total
+/// current at z_ref is the standing-wave sum of the ≈1 A incident wave
+/// and its reflection, `I = I⁺·(1 − Γ_L)`, so `½·Re(Zin)` alone is NOT
+/// the accepted power (see [`accepted_power`]).
+pub fn coax_impedance_and_current(
+    mesh: &Mesh,
+    sys: &EdgeSystem,
+    cp: &CoaxPortRequest,
+    x: &[Complex64],
+    frequency_hz: f64,
+) -> Result<(Complex64, Complex64)> {
     let (v, i) = coax_vi(mesh, sys, cp, x, frequency_hz)?;
-    Ok(v / i)
+    Ok((v / i, i))
+}
+
+/// Accepted power at the reference plane from the extracted `(V, I)`:
+/// `P_acc = ½·Re(V·conj(I)) = ½·|I|²·Re(Zin)`.
+///
+/// For the legacy lumped port the impressed current is exactly 1 A, so
+/// this reduces to `½·Re(Zin)` — but on the coax path the total current
+/// at z_ref differs from the ≈1 A incident current, and using
+/// `½·Re(Zin)` there inflates the reported gain/efficiency by |I|².
+pub fn accepted_power(v: Complex64, i: Complex64) -> f64 {
+    0.5 * (v * i.conj()).re
+}
+
+/// Deep-coax accepted-power extraction (follow-up to the z_ref fix).
+///
+/// The reference plane z_ref (−0.25 mm, just below the ground plane)
+/// sits in the evanescent near field of the feed discontinuity: on a
+/// lossless coax ½·Re(V·I*) must be conserved along z, but it rises
+/// 17–109% from z_ref to depth (Snyder 19.14 → 22.43 W, Othman 8.41 →
+/// 17.60 W). The far-field accepted power is therefore taken from a
+/// plane DEEP in the coax, where the TEM power flow has converged,
+/// while Zin stays at z_ref (the impedance verdicts rest on
+/// cross-solver agreement; see the rotation-consistency check below).
+///
+/// The two planes are derived from the port plane so they adapt to any
+/// request: the deep plane 0.5 mm above `z_port`, the check plane
+/// 1.5 mm above it. For the campaign legs (`z_port` = −6 mm) these are
+/// exactly the −5.5 / −4.5 mm planes, which agree to ≤1% on all three
+/// legs. `rel_agreement` is the guard: if the two planes disagree, the
+/// TEM flow has not converged and the deep value is not trustworthy.
+pub struct DeepCoaxPacc {
+    /// Accepted power at the deep plane (the far-field Pacc).
+    pub pacc_deep: f64,
+    /// Accepted power at the check plane (agreement guard).
+    pub pacc_check: f64,
+    /// `|pacc_deep − pacc_check| / mean(pacc_deep, pacc_check)`.
+    pub rel_agreement: f64,
+    /// Deep-plane z (m), `z_port + 0.5 mm`.
+    pub z_deep: f64,
+    /// Check-plane z (m), `z_port + 1.5 mm`.
+    pub z_check: f64,
+    /// Impedance at the deep plane (rotation-consistency check input).
+    pub zin_deep: Complex64,
+    /// Impedance at the check plane (rotation-consistency check input).
+    pub zin_check: Complex64,
+}
+
+/// The two deep-coax extraction planes for a port request, derived from
+/// the port plane: `(z_deep, z_check) = (z_port + 0.5 mm, z_port + 1.5 mm)`.
+pub fn deep_coax_planes(cp: &CoaxPortRequest) -> (f64, f64) {
+    (cp.z_port + 0.5e-3, cp.z_port + 1.5e-3)
+}
+
+/// Relative agreement of two accepted-power values: `|a − b| / mean(a, b)`.
+pub fn pacc_agreement(a: f64, b: f64) -> f64 {
+    (a - b).abs() / (0.5 * (a + b))
+}
+
+/// Accepted power from the deep-coax planes (see [`DeepCoaxPacc`]).
+pub fn deep_coax_accepted_power(
+    mesh: &Mesh,
+    sys: &EdgeSystem,
+    cp: &CoaxPortRequest,
+    x: &[Complex64],
+    frequency_hz: f64,
+) -> Result<DeepCoaxPacc> {
+    let (z_deep, z_check) = deep_coax_planes(cp);
+    let (v_deep, i_deep) = coax_vi_at_z(mesh, sys, cp, x, frequency_hz, z_deep)?;
+    let (v_check, i_check) = coax_vi_at_z(mesh, sys, cp, x, frequency_hz, z_check)?;
+    let pacc_deep = accepted_power(v_deep, i_deep);
+    let pacc_check = accepted_power(v_check, i_check);
+    Ok(DeepCoaxPacc {
+        pacc_deep,
+        pacc_check,
+        rel_agreement: pacc_agreement(pacc_deep, pacc_check),
+        z_deep,
+        z_check,
+        zin_deep: v_deep / i_deep,
+        zin_check: v_check / i_check,
+    })
+}
+
+/// TEM phase constant in the coax dielectric: `β = k0·√εr_diel`.
+pub fn coax_line_beta(frequency_hz: f64, eps_diel: f64) -> f64 {
+    2.0 * PI * frequency_hz / C0 * eps_diel.sqrt()
+}
+
+/// Power-voltage characteristic impedance of the square-coax TEM mode
+/// for the campaign cross-section (half_pin 0.65 mm, half_diel 2.2 mm,
+/// eps_diel 2.1): 44.88 Ω. Provenance: Palace's wave-port mode check on
+/// this exact cross-section reports Z_PV = 44.88 Ω at every frequency
+/// (the round-coax value for the same a/b would be 50.48 Ω — the square
+/// section's TEM mode is NOT the round 1/r mode). Use only for this
+/// cross-section; the rotation check is a diagnostic, not a solver input.
+pub const COAX_Z_PV_OHMS: f64 = 44.88;
+
+/// Rotate an impedance along a lossless TEM line of characteristic
+/// impedance `z0` (Ω) and phase constant `beta` (rad/m) by a signed
+/// distance `d` (m): `d > 0` moves toward the load (+z),
+/// `Z(z+d) = Z0·(Z − j·Z0·tan(βd)) / (Z0 − j·Z·tan(βd))`;
+/// `d < 0` is the exact inverse (tan is odd), so rotating by `+d` then
+/// `−d` returns the starting impedance.
+///
+/// Rotation-consistency check: on a lossless line the impedance measured
+/// at a clean (pure-TEM) plane, rotated to another plane, must reproduce
+/// the impedance measured there directly. It does NOT for z_ref: rotating
+/// Zin from the −5.5 mm deep plane to z_ref misses the directly measured
+/// Zin(z_ref) by 12–43% (Snyder/Rana/Othman), while the deep→deep control
+/// (one plane to the next, 1 mm) reproduces to ~1% — the z_ref plane is
+/// contaminated by the feed discontinuity's evanescent near field, and
+/// Zin(z_ref) is biased with it. The miss is robust to the Z0 choice: a
+/// per-leg best-fit real Z0 (43.1–43.8 Ω) still leaves an 11–37% miss.
+/// (A two-plane inversion for Z0 is NOT used here: β·1 mm ≈ 0.07 rad, so
+/// the inversion is ill-conditioned — its roots are unstable and complex
+/// on Othman.)
+pub fn rotate_impedance(z: Complex64, z0: f64, beta: f64, d: f64) -> Complex64 {
+    let t = (beta * d).tan();
+    let num = z - Complex64::new(0.0, z0 * t);
+    let den = Complex64::new(z0, 0.0) - Complex64::new(0.0, t) * z;
+    z0 * num / den
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepted_power_known_vi() {
+        // V = 50+10j V, I = 1.1+0.2j A:
+        // V·conj(I) = (50+10j)(1.1−0.2j) = 57+1j, so P_acc = 28.5 W.
+        let v = Complex64::new(50.0, 10.0);
+        let i = Complex64::new(1.1, 0.2);
+        assert!((accepted_power(v, i) - 28.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn accepted_power_is_half_i_squared_times_re_zin() {
+        // P_acc = ½·|I|²·Re(V/I) for a mismatched, complex port.
+        let v = Complex64::new(36.5491, -2.2630);
+        let i = Complex64::new(1.1023, 0.1877);
+        let zin = v / i;
+        let expected = 0.5 * i.norm_sqr() * zin.re;
+        assert!((accepted_power(v, i) - expected).abs() < 1e-12);
+        // The |I|² factor here is ~1.25: the legacy ½·Re(Zin) would
+        // overstate the accepted power by that factor.
+        assert!((i.norm_sqr() - 1.25).abs() < 0.01);
+    }
+
+    #[test]
+    fn accepted_power_legacy_1a_reduces_to_half_re_zin() {
+        // The legacy lumped port drives exactly 1 A, so its accepted
+        // power is ½·Re(Zin) — the formula the legacy path keeps.
+        let zin = Complex64::new(36.5491, -2.2630);
+        let one_amp = Complex64::new(1.0, 0.0);
+        assert!((accepted_power(zin, one_amp) - 0.5 * zin.re).abs() < 1e-12);
+    }
+
+    #[test]
+    fn deep_coax_planes_derive_from_z_port() {
+        // Campaign legs: z_port = −6 mm → deep −5.5 mm, check −4.5 mm.
+        let cp = CoaxPortRequest {
+            center: [0.0, 0.0],
+            z_port: -0.006,
+            z_ref: -0.00025,
+            half_pin: 0.00065,
+            half_diel: 0.0022,
+            eps_diel: 2.1,
+            z_port_top: None,
+        };
+        let (z_deep, z_check) = deep_coax_planes(&cp);
+        assert!((z_deep - (-0.0055)).abs() < 1e-12);
+        assert!((z_check - (-0.0045)).abs() < 1e-12);
+        // And a different port plane moves both planes with it.
+        let mut cp2 = cp;
+        cp2.z_port = -0.008;
+        let (z_deep2, z_check2) = deep_coax_planes(&cp2);
+        assert!((z_deep2 - (-0.0075)).abs() < 1e-12);
+        assert!((z_check2 - (-0.0065)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn pacc_agreement_is_relative_to_mean() {
+        assert!((pacc_agreement(22.43, 22.41) - 0.02 / 22.42).abs() < 1e-12);
+        assert!(pacc_agreement(10.0, 10.0) == 0.0);
+        // The three legs' deep-plane agreements (Anvil, 2026-11-19):
+        // Snyder 22.43/22.41, Rana 22.56/22.54, Othman 17.60/17.42.
+        assert!(pacc_agreement(22.43, 22.41) < 0.01);
+        assert!(pacc_agreement(22.56, 22.54) < 0.01);
+        assert!(pacc_agreement(17.60, 17.42) < 0.011);
+    }
+
+    #[test]
+    fn rotate_impedance_matched_load_is_invariant() {
+        // A matched load looks like Z0 from every plane.
+        let z = rotate_impedance(Complex64::new(44.88, 0.0), 44.88, 71.8, 5.25e-3);
+        assert!((z - Complex64::new(44.88, 0.0)).norm() < 1e-9);
+    }
+
+    #[test]
+    fn rotate_impedance_short_circuit() {
+        // A short AT the load plane, viewed from d before it (i.e.
+        // rotating the short AWAY from the load by −d): Z = j·Z0·tan(βd).
+        let beta = 71.829;
+        let d = 1e-3;
+        let z = rotate_impedance(Complex64::new(0.0, 0.0), 44.88, beta, -d);
+        let expected = Complex64::new(0.0, 44.88 * (beta * d).tan());
+        assert!((z - expected).norm() < 1e-9);
+    }
+
+    #[test]
+    fn rotate_impedance_round_trip_returns_start() {
+        // Rotating +d then −d is the exact inverse (tan is odd).
+        let z0 = Complex64::new(41.2182, -2.0442);
+        let fwd = rotate_impedance(z0, 44.88, 71.829, 5.25e-3);
+        let back = rotate_impedance(fwd, 44.88, 71.829, -5.25e-3);
+        assert!((back - z0).norm() < 1e-9);
+    }
+
+    #[test]
+    fn rotate_impedance_known_numeric_case() {
+        // Hand-checked against the Python reference implementation:
+        // Z = 41.2182 − 2.0442j at −5.5 mm, Z0 = 44.88 Ω, β = 71.829
+        // rad/m, d = +1 mm toward the load → 41.5220 − 2.5379j.
+        let z = rotate_impedance(Complex64::new(41.2182, -2.0442), 44.88, 71.829, 1e-3);
+        assert!((z.re - 41.5220).abs() < 1e-3, "z={z}");
+        assert!((z.im - (-2.5379)).abs() < 1e-3, "z={z}");
+    }
+
+    #[test]
+    fn coax_line_beta_is_k0_times_sqrt_eps() {
+        // TEM in PTFE (eps 2.1) at 5.35 GHz: k0·√2.1 = 162.4 m⁻¹
+        // (Palace mode check, Othman leg).
+        let beta = coax_line_beta(5.35e9, 2.1);
+        assert!((beta - 162.4).abs() < 0.2, "beta={beta}");
+    }
 }

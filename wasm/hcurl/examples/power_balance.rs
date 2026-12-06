@@ -11,9 +11,22 @@
 //!   Conductors are PEC in this model (conductor tets are excluded), so
 //!   there is no conductor-loss term to integrate.
 //!
-//! `R_power = 2·(P_rad + P_loss)/|I|²` at the 1 A feed. Agreement with
-//! `Re(Zin)` convicts the driven port model; a value ≫ Re(Zin) toward
-//! ~50 Ω would reopen the voltage path.
+//! The balance target is the TRUE accepted power at the port:
+//! `½·Re(V·conj(I))` from [`coax_vi`] on the coax path, `½·Re(Zin)` on
+//! the legacy gap feed (whose impressed current is exactly 1 A).
+//! On the coax path the (V, I) are taken from a plane DEEP in the coax
+//! (see [`deep_coax_accepted_power`]): the z_ref plane sits in the feed
+//! discontinuity's evanescent near field and its ½·Re(V·I*)
+//! mis-measures the TEM power flow (it rises 17–109% from z_ref to
+//! depth on a lossless coax). The z_ref value is still printed for
+//! comparison, but the balance gate is against the deep Pacc.
+//! `R_power = 2·(P_rad + P_loss)/|I|²` at the feed current. Agreement
+//! with `Re(Zin)` convicts the driven port model; a value ≫ Re(Zin)
+//! toward ~50 Ω would reopen the voltage path. On the coax path a
+//! `P_rad + P_loss` that still exceeds `½·Re(V·I*)` by ~20–50% would
+//! confirm the first-order-ABC residual behind the eff > 1 anomaly
+//! (the |I|² accepted-power fix is the primary cause, this is the
+//! deciding test for the secondary one).
 //!
 //! ```sh
 //! cargo run --release --example power_balance -- /path/to/2300.req
@@ -24,6 +37,9 @@ use hcurl_fem::ams::AmsPreconditioner;
 use hcurl_fem::assembly::assemble_hcurl;
 use hcurl_fem::basis::{edge_length, local_matrices};
 use hcurl_fem::budget::Budget;
+use hcurl_fem::coax::{
+    accepted_power, build_coax_rhs, coax_vi, deep_coax_accepted_power, find_port_faces,
+};
 use hcurl_fem::constants::EPS0;
 use hcurl_fem::edge::build_edge_system;
 use hcurl_fem::farfield::{compute_far_field, FarFieldOptions};
@@ -49,9 +65,19 @@ fn main() {
     let sys = build_edge_system(&mesh).expect("edge system");
     let matrix = assemble_hcurl(&mesh, &sys, frequency_hz, &budget).expect("assembly");
 
-    let (positive, negative) = terminals_from_facets(&mesh).expect("terminals");
-    let feed = select_gap_feed(&mesh, &sys, positive, negative).expect("feed");
-    let rhs = build_port_rhs(&mesh, &sys, &feed, frequency_hz).expect("rhs");
+    // Coax path: incident TEM drive + V/I extraction at z_ref.
+    // Legacy path: lumped gap feed, impressed current exactly 1 A.
+    // Both branches keep the solved field identical in form; only the
+    // drive and the accepted-power normalisation differ.
+    let coax = mesh.coax_port;
+    let rhs = if let Some(cp) = &coax {
+        let faces = find_port_faces(&mesh, &sys, cp);
+        build_coax_rhs(&mesh, &sys, cp, &faces, frequency_hz).expect("coax rhs")
+    } else {
+        let (positive, negative) = terminals_from_facets(&mesh).expect("terminals");
+        let feed = select_gap_feed(&mesh, &sys, positive, negative).expect("feed");
+        build_port_rhs(&mesh, &sys, &feed, frequency_hz).expect("rhs")
+    };
 
     let t = Instant::now();
     let ams = AmsPreconditioner::build(&mesh, &sys, &matrix).expect("ams build");
@@ -66,11 +92,46 @@ fn main() {
     .expect("ams solve");
     let wall = t.elapsed().as_secs_f64();
     assert!(res.converged, "AMS did not converge");
-    let zin = port_voltage(&mesh, &sys, &feed, negative, &res.x).expect("zin");
+    // True accepted power at the port: ½·Re(V·conj(I)) on the coax path
+    // (total current, NOT the ≈1 A incident current), ½·Re(Zin) on the
+    // legacy 1 A gap feed. On the coax path the (V, I) come from the
+    // deep-coax planes — the z_ref value is printed for comparison only,
+    // because z_ref sits in the feed discontinuity's evanescent near
+    // field and mis-measures the TEM power flow.
+    let (zin, i_norm_sqr, p_acc_true, p_acc_ref, deep_info) = if let Some(cp) = &coax {
+        let (v, i) = coax_vi(&mesh, &sys, cp, &res.x, frequency_hz).expect("coax_vi");
+        let deep =
+            deep_coax_accepted_power(&mesh, &sys, cp, &res.x, frequency_hz).expect("deep pacc");
+        (
+            v / i,
+            i.norm_sqr(),
+            deep.pacc_deep,
+            accepted_power(v, i),
+            Some((deep.z_deep, deep.z_check, deep.pacc_check, deep.rel_agreement, deep.zin_deep)),
+        )
+    } else {
+        let (positive, negative) = terminals_from_facets(&mesh).expect("terminals");
+        let feed = select_gap_feed(&mesh, &sys, positive, negative).expect("feed");
+        let zin = port_voltage(&mesh, &sys, &feed, negative, &res.x).expect("zin");
+        (zin, 1.0, 0.5 * zin.re, 0.5 * zin.re, None)
+    };
     println!(
-        "AMS: iters={} residual={:.3e} wall={:.1}s Zin={:.6}-j{:.6}",
-        res.iterations, res.residual_norm, wall, zin.re, -zin.im
+        "AMS: iters={} residual={:.3e} wall={:.1}s Zin={:.6}-j{:.6} |I|^2={:.4} P_acc(true)=½·Re(V·I*)={:.6e} W",
+        res.iterations, res.residual_norm, wall, zin.re, -zin.im, i_norm_sqr, p_acc_true
     );
+    if let Some((z_deep, z_check, p_check, agree, zin_deep)) = deep_info {
+        println!(
+            "P_acc deep: z={:.2} mm {:.6e} W, z={:.2} mm {:.6e} W, agreement {:.2}% (z_ref P_acc={:.6e} W for comparison; Zin(deep)={:.4}-j{:.4} ohm)",
+            z_deep * 1e3,
+            p_acc_true,
+            z_check * 1e3,
+            p_check,
+            100.0 * agree,
+            p_acc_ref,
+            zin_deep.re,
+            -zin_deep.im
+        );
+    }
 
     // --- Independent radiated power (far-field integral). ---
     let ff = compute_far_field(
@@ -135,12 +196,30 @@ fn main() {
     }
 
     let p_acc_fields = p_rad + p_loss;
-    let r_power = 2.0 * p_acc_fields; // |I| = 1 A
+    let r_power = 2.0 * p_acc_fields / i_norm_sqr;
     println!(
-        "P_acc(fields) = {:.6e} W  ->  R_power = {:.4} ohm   vs   Re(Zin) = {:.4} ohm   ratio = {:.3}",
+        "P_acc(fields) = {:.6e} W  vs  P_acc(true) = {:.6e} W  ratio = {:.3}  (fields close to the true accepted power iff the ABC/prad inflation is negligible)",
         p_acc_fields,
+        p_acc_true,
+        p_acc_fields / p_acc_true
+    );
+    println!(
+        "R_power = {:.4} ohm   vs   Re(Zin) = {:.4} ohm   ratio = {:.3}",
         r_power,
         zin.re,
         r_power / zin.re
     );
+    if let Some((_, _, _, _, zin_deep)) = deep_info {
+        // Same resistance at the deep plane: R_power(deep) =
+        // 2·P_fields/|I_deep|² with |I_deep|² = 2·Pacc_deep/Re(Zin_deep),
+        // i.e. P_fields·Re(Zin_deep)/Pacc_deep. Closes to Re(Zin_deep)
+        // iff the fields and the deep extraction agree.
+        let r_power_deep = p_acc_fields * zin_deep.re / p_acc_true;
+        println!(
+            "R_power(deep) = {:.4} ohm   vs   Re(Zin_deep) = {:.4} ohm   ratio = {:.3}",
+            r_power_deep,
+            zin_deep.re,
+            r_power_deep / zin_deep.re
+        );
+    }
 }

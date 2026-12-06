@@ -147,14 +147,39 @@ pub fn solve_point(request: &PointRequest, budget: &Budget) -> Result<PointRespo
         ));
     }
 
-    // Legacy path: the impressed current is exactly 1 A, so Zin = V.
-    // Coax path: Zin = V/I at the reference plane from the total fields.
-    let zin = if let Some(cp) = &coax {
-        crate::coax::coax_impedance(&mesh, &sys, cp, &kry.x, frequency_hz)?
+    // Legacy path: the impressed current is exactly 1 A, so Zin = V and
+    // the accepted power is ½·Re(Zin).
+    // Coax path: Zin = V/I at the reference plane from the total fields,
+    // but the accepted power is ½·Re(V·conj(I)) from a plane DEEP in the
+    // coax — NOT at z_ref. The z_ref plane (−0.25 mm) sits in the
+    // evanescent near field of the feed discontinuity, so ½·Re(V·I*)
+    // there mis-measures the TEM power flow (it rises 17–109% from z_ref
+    // to depth on a lossless coax); the deep planes (−4.5/−5.5 mm)
+    // agree to ~1% and the power balance closes against them to <0.3%.
+    // Zin itself stays at z_ref (see the rotation-consistency check in
+    // coax.rs: Zin(z_ref) does not rotate back from the deep plane —
+    // it is biased by the same near field — but the impedance verdicts
+    // rest on cross-solver agreement, so z_ref is kept).
+    let (zin, pacc) = if let Some(cp) = &coax {
+        let (v, i) = crate::coax::coax_vi(&mesh, &sys, cp, &kry.x, frequency_hz)?;
+        let deep = crate::coax::deep_coax_accepted_power(&mesh, &sys, cp, &kry.x, frequency_hz)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if deep.rel_agreement > 0.01 {
+            eprintln!(
+                "coax pacc: deep planes disagree by {:.2}% (z={:.2} mm: {:.4e} W, z={:.2} mm: {:.4e} W) — TEM flow not converged",
+                100.0 * deep.rel_agreement,
+                deep.z_deep * 1e3,
+                deep.pacc_deep,
+                deep.z_check * 1e3,
+                deep.pacc_check
+            );
+        }
+        (v / i, deep.pacc_deep)
     } else {
         let (positive, negative) = terminals_from_facets(&mesh)?;
         let feed = select_gap_feed(&mesh, &sys, positive, negative)?;
-        port_voltage(&mesh, &sys, &feed, negative, &kry.x)?
+        let zin = port_voltage(&mesh, &sys, &feed, negative, &kry.x)?;
+        (zin, 0.5 * zin.re)
     };
     if !zin.re.is_finite() || !zin.im.is_finite() {
         return Ok(failed_point(
@@ -197,7 +222,7 @@ pub fn solve_point(request: &PointRequest, budget: &Budget) -> Result<PointRespo
                 &sys,
                 &kry.x,
                 frequency_hz,
-                0.5 * zin.re,
+                pacc,
                 &options,
                 budget,
             ) {

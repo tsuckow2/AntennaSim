@@ -31,7 +31,8 @@
 //! - [`geometry`] — tetrahedral Jacobian, barycentric gradients
 //! - [`basis`] — first-order Nédélec basis, analytic element brackets
 //! - [`assembly`] — curl-curl / mass / ABC assembly
-//! - [`krylov`] — complex BiCGSTAB + symmetric Gauss–Seidel
+//! - [`krylov`] — complex BiCGSTAB and restarted GMRES(m), plus the
+//!   Jacobi / SGS / AMS preconditioners
 //! - [`port`] — gap source, V/I extraction, S11
 //! - [`farfield`] — Stratton–Chu near-to-far-field transform
 //! - [`par`] — data-parallel loops (Rayon natively and on wasm32 with the

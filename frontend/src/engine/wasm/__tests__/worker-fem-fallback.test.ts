@@ -62,6 +62,12 @@ describe("worker-fem TypeScript fallback", () => {
       points_total: 1,
       stage: "solving",
     });
+    // The solving stage is announced BEFORE the point is solved, so the
+    // card never sits on the stale "Loading solver…" label during a long
+    // first point (the reported references Run hang).
+    expect(progress).toContainEqual(
+      expect.objectContaining({ point_index: 0, points_total: 1, stage: "solving" }),
+    );
     const response = terminal;
     expect(response?.type).toBe("success");
     if (response?.type !== "success") return;

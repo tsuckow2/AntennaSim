@@ -126,6 +126,8 @@ export interface Boundary {
   kind: "radiation" | "pml";
   padding_m: number;
   layers?: number;
+  /** Round-25 P-C: optional override of the +x face padding only. */
+  padding_east_m?: number;
 }
 
 export interface MeshHint {
@@ -256,6 +258,7 @@ export function validateModelIR(ir: unknown): IRDiagnostic[] {
   (value.boundaries as Boundary[]).forEach((boundary, i) => {
     if (boundary.kind !== "radiation" && boundary.kind !== "pml") errors.push(diagnostic(`boundaries[${i}].kind`, "must be radiation or pml"));
     if (!finite(boundary.padding_m) || boundary.padding_m <= 0) errors.push(diagnostic(`boundaries[${i}].padding_m`, "must be > 0"));
+    if (boundary.padding_east_m !== undefined && (!finite(boundary.padding_east_m) || boundary.padding_east_m <= 0)) errors.push(diagnostic(`boundaries[${i}].padding_east_m`, "must be > 0"));
     if (boundary.kind === "pml" && (!Number.isInteger(boundary.layers) || boundary.layers! < 1)) errors.push(diagnostic(`boundaries[${i}].layers`, "must be a positive integer for PML"));
   });
   return errors;

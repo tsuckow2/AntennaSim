@@ -43,7 +43,7 @@ function snyderIR(layers: number): ModelIR {
   const zHint = (region: string) => ({
     region,
     max_size_m: MESH_M,
-    max_size_by_axis_m: { z: zSize },
+    max_size_by_axis_m: { x: XY_MM / 1000, y: XY_MM / 1000, z: zSize },
   });
   const subIds = ["substrate_l", "substrate_r", "substrate_f", "substrate_b"];
   return {
@@ -51,7 +51,7 @@ function snyderIR(layers: number): ModelIR {
     paramSchemaVersion: 1,
     materials: [
       { name: "copper", epsilon_r: 1, mu_r: 1, conductivity_s_m: 5.8e7 },
-      { name: "fr4", epsilon_r: 4.4, mu_r: 1, loss_tangent: 0.02 },
+      { name: "fr4", epsilon_r: ER, mu_r: 1, loss_tangent: 0.02 },
     ],
     entities: [
       // Substrate split into boxes around the probe footprint (no overlaps).
@@ -126,11 +126,16 @@ function snyderIR(layers: number): ModelIR {
   };
 }
 
-const LAYERS = [1, 2, 3, 4, 6];
+const LAYERS = (process.env.SNYDER_LAYERS ?? "1,2,3,4,6").split(",").map((s) => parseInt(s.trim(), 10));
 const FREQS_MHZ = [2300, 2400, 2500, 2600, 2700, 2800];
+// Experiment knobs: substrate permittivity, in-plane (x/y) hint on the
+// substrate boxes, and an output tag so runs don't clobber each other.
+const ER = parseFloat(process.env.SNYDER_ER ?? "4.4");
+const XY_MM = parseFloat(process.env.SNYDER_XY_HINT_MM ?? "5");
+const TAG = process.env.SNYDER_TAG ?? `er${ER}_xy${XY_MM}`;
 // Persistent workspace dir: /tmp is wiped on VM replacement.
 // Override with SNYDER_SWEEP_OUT.
-const OUT = process.env.SNYDER_SWEEP_OUT ?? `${process.env.HOME}/workspace/snyder_sweep`;
+const OUT = `${process.env.SNYDER_SWEEP_OUT ?? `${process.env.HOME}/workspace/snyder_sweep`}/${TAG}`;
 
 const manifest: Record<string, unknown> = {};
 for (const layers of LAYERS) {

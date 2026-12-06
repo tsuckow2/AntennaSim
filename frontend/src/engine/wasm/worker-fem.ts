@@ -260,6 +260,10 @@ async function solve(
           abi_version: HCURL_ABI_VERSION,
         }),
       });
+      // Announce the point BEFORE solving it: a long first point otherwise
+      // leaves the card on the stale "Loading solver…" label for its whole
+      // duration (the reported references Run hang).
+      onProgress(pointIndex, frequencies.length, "solving");
       const rsp = invokePoint(module as HcurlSolverModule, packed);
       onProgress(pointIndex + 1, frequencies.length, "solving");
       let farField: ReturnType<typeof unpackHcurlFarFieldBlob> | null = null;
@@ -350,6 +354,8 @@ async function solve(
       }
       : undefined;
     const solved = frequencies.map((frequencyMhz, pointIndex) => {
+      // Same pre-solve announcement as the native path (see above).
+      onProgress(pointIndex, frequencies.length, "solving");
       const result = solveFEMPoint({
         ...solverInputBase,
         frequencyHz: frequencyMhz * 1_000_000,

@@ -52,7 +52,7 @@ export const FEM_ATTR_PORT_NEGATIVE = 31;
 /** Conductivity at/above which a material is treated as a conductor (PEC). */
 export const FEM_CONDUCTOR_CONDUCTIVITY_S_M = 1e4;
 /** Grid planes closer than this are merged (float noise from center +/- size/2). */
-const COORD_SNAP_M = 1e-12;
+export const COORD_SNAP_M = 1e-12;
 
 export interface FEMMeshMaterialEntry {
   attribute: number;
@@ -125,7 +125,7 @@ export interface MeshedSheet {
   vMax: number;
 }
 
-const snap = (value: number): number => Math.round(value / COORD_SNAP_M) * COORD_SNAP_M;
+export const snap = (value: number): number => Math.round(value / COORD_SNAP_M) * COORD_SNAP_M;
 
 function isConductor(material: Material): boolean {
   return (
@@ -342,7 +342,31 @@ function pointTriangleDistanceSq(p: Vec3, a: Vec3, b: Vec3, c: Vec3): number {
  *             selected geometrically at the port plane. When omitted, the
  *             port sets stay empty.
  */
-export function buildFEMMesh(ir: ModelIR, meshSizeM: number, port?: FEMPortTerminals): FEMMeshArtifact {
+export interface PreparedMeshInputs {
+  boxes: MeshedBox[];
+  sheets: MeshedSheet[];
+  effectiveHints: MeshHint[];
+  coax: ResolvedCoaxPort | undefined;
+  airBox: MeshedBox;
+  allBoxes: MeshedBox[];
+  boxByAttribute: Map<number, MeshedBox>;
+  materialByName: Map<string, Material>;
+  sortedNames: string[];
+  attributeByMaterial: Map<string, number>;
+}
+
+/**
+ * Shared preamble for both meshers (tensor and non-tensor): validate the IR,
+ * convert entities, inject the coax feed geometry (hole the feed column,
+ * clip ground sheets, inject pin/PTFE/frame boxes + hints), check for
+ * overlapping boxes, and build the enclosing airbox. Extracted verbatim
+ * from buildFEMMesh (round 18) so the two meshers cannot diverge here.
+ */
+export function prepareFEMMeshInputs(
+  ir: ModelIR,
+  meshSizeM: number,
+  port?: FEMPortTerminals,
+): PreparedMeshInputs {
   const diagnostics = validateModelIR(ir);
   const firstError = diagnostics.find((item) => item.severity === "error");
   if (firstError) throw new Error(`Invalid ModelIR: ${firstError.path} ${firstError.message}`);
@@ -456,6 +480,11 @@ export function buildFEMMesh(ir: ModelIR, meshSizeM: number, port?: FEMPortTermi
     throw new Error("missing_air_domain: a radiation or PML boundary with padding_m is required for volume FEM");
   }
   const padding = Math.max(...ir.boundaries.map((boundary) => boundary.padding_m));
+  // Round-25 P-C: an optional per-face +x padding override. When unset
+  // the air box is exactly the pre-round-25 one (byte-identical meshes).
+  const eastPadding =
+    ir.boundaries.find((boundary) => boundary.padding_east_m !== undefined)
+      ?.padding_east_m ?? padding;
 
   // Explicit outer air volume enclosing every solid region and sheet.
   const airMin: Vec3 = [Infinity, Infinity, Infinity];
@@ -479,7 +508,7 @@ export function buildFEMMesh(ir: ModelIR, meshSizeM: number, port?: FEMPortTermi
   const airBox: MeshedBox = {
     id: "airbox",
     min: [snap(airMin[0]! - padding), snap(airMin[1]! - padding), snap(airMin[2]! - padding)],
-    max: [snap(airMax[0]! + padding), snap(airMax[1]! + padding), snap(airMax[2]! + padding)],
+    max: [snap(airMax[0]! + eastPadding), snap(airMax[1]! + padding), snap(airMax[2]! + padding)],
     attribute: FEM_REGION_AIR,
     conductor: false,
     airLike: true,
@@ -493,7 +522,32 @@ export function buildFEMMesh(ir: ModelIR, meshSizeM: number, port?: FEMPortTermi
   }
   const allBoxes = [...boxes, airBox];
   const boxByAttribute = new Map(allBoxes.map((box) => [box.attribute, box]));
+  return {
+    boxes,
+    sheets,
+    effectiveHints,
+    coax,
+    airBox,
+    allBoxes,
+    boxByAttribute,
+    materialByName,
+    sortedNames,
+    attributeByMaterial,
+  };
+}
 
+/**
+ * Tensor-product axis planes (the ONLY tensor part of the grid stage):
+ * planes snapped to every box face, subdivided per the min-hint rule.
+ * The non-tensor mesher reuses this for the z axis only (z planes stay
+ * global, per the round-16 §5 spec); x/y come from the footprint tiling.
+ */
+export function computeTensorPlanes(
+  allBoxes: MeshedBox[],
+  sheets: MeshedSheet[],
+  effectiveHints: MeshHint[],
+  meshSizeM: number,
+): number[][] {
   // Tensor-product grid: planes snapped to every box face, then subdivided so
   // no interval exceeds the requested size (or an applicable mesh hint).
   // Zero-thickness sheets contribute their normal plane plus their in-plane
@@ -535,98 +589,30 @@ export function buildFEMMesh(ir: ModelIR, meshSizeM: number, port?: FEMPortTermi
     axisPlanes.push(faces[faces.length - 1]!);
     planes[axis] = [...new Set(axisPlanes.map(snap))].sort((x, y) => x - y);
   }
+  return planes;
+}
 
-  const nx = planes[0]!.length - 1;
-  const ny = planes[1]!.length - 1;
-  const nz = planes[2]!.length - 1;
-  const vertexAt = (ix: number, iy: number, iz: number): number => iz * (ny + 1) * (nx + 1) + iy * (nx + 1) + ix;
-  const vertices = new Float64Array((nx + 1) * (ny + 1) * (nz + 1) * 3);
-  for (let iz = 0; iz <= nz; iz += 1) {
-    for (let iy = 0; iy <= ny; iy += 1) {
-      for (let ix = 0; ix <= nx; ix += 1) {
-        const v = vertexAt(ix, iy, iz) * 3;
-        vertices[v] = planes[0]![ix]!;
-        vertices[v + 1] = planes[1]![iy]!;
-        vertices[v + 2] = planes[2]![iz]!;
-      }
-    }
-  }
+export interface FinishMeshInputs {
+  vertices: Float64Array;
+  tets: number[] | Uint32Array;
+  tetRegions: number[] | Uint32Array;
+  minQuality: number;
+  warnings: string[];
+  prepared: PreparedMeshInputs;
+  port?: FEMPortTerminals;
+  meshSizeM: number;
+}
+
+/**
+ * Shared downstream for both meshers (grid-agnostic): facet inventory,
+ * boundary classification, zero-thickness PEC sheet tagging, port
+ * terminal mapping, material table. Consumes arbitrary conforming tets;
+ * it never assumes a tensor grid. Extracted verbatim from buildFEMMesh.
+ */
+export function finishFEMMesh(input: FinishMeshInputs): FEMMeshArtifact {
+  const { vertices, tets, tetRegions, minQuality, warnings, prepared, port, meshSizeM } = input;
+  const { sheets, coax, boxByAttribute, materialByName, sortedNames, attributeByMaterial } = prepared;
   const vertexCoord = (index: number): Vec3 => [vertices[index * 3]!, vertices[index * 3 + 1]!, vertices[index * 3 + 2]!];
-
-  // Cells: each brick belongs to exactly one region (innermost box wins; the
-  // airbox catches the rest). Boxes never overlap, so this is unambiguous.
-  const cellRegion: number[] = [];
-  let minQuality = 1;
-  const warnings: string[] = [];
-  for (let iz = 0; iz < nz; iz += 1) {
-    for (let iy = 0; iy < ny; iy += 1) {
-      for (let ix = 0; ix < nx; ix += 1) {
-        const x0 = planes[0]![ix]!;
-        const x1 = planes[0]![ix + 1]!;
-        const y0 = planes[1]![iy]!;
-        const y1 = planes[1]![iy + 1]!;
-        const z0 = planes[2]![iz]!;
-        const z1 = planes[2]![iz + 1]!;
-        const centroid: Vec3 = [(x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2];
-        let region = FEM_REGION_AIR;
-        for (const box of boxes) {
-          if (
-            centroid[0] > box.min[0]! && centroid[0] < box.max[0]! &&
-            centroid[1] > box.min[1]! && centroid[1] < box.max[1]! &&
-            centroid[2] > box.min[2]! && centroid[2] < box.max[2]!
-          ) {
-            region = box.attribute;
-            break;
-          }
-        }
-        const dx = x1 - x0;
-        const dy = y1 - y0;
-        const dz = z1 - z0;
-        minQuality = Math.min(minQuality, Math.min(dx, dy, dz) / Math.max(dx, dy, dz));
-        cellRegion.push(region);
-      }
-    }
-  }
-  if (minQuality < 0.2) {
-    warnings.push(
-      `Mesh contains high-aspect-ratio cells (min quality ${minQuality.toFixed(3)}); thin features may degrade solver conditioning.`,
-    );
-  }
-
-  // Six tetrahedra per cell (Kuhn subdivision along the v000->v111 diagonal).
-  // All cells share the same diagonal direction, so face triangulations match
-  // across neighboring cells and the mesh is conforming.
-  const tets: number[] = [];
-  const tetRegions: number[] = [];
-  const cellIndex = (ix: number, iy: number, iz: number): number => iz * ny * nx + iy * nx + ix;
-  for (let iz = 0; iz < nz; iz += 1) {
-    for (let iy = 0; iy < ny; iy += 1) {
-      for (let ix = 0; ix < nx; ix += 1) {
-        const v000 = vertexAt(ix, iy, iz);
-        const v100 = vertexAt(ix + 1, iy, iz);
-        const v010 = vertexAt(ix, iy + 1, iz);
-        const v110 = vertexAt(ix + 1, iy + 1, iz);
-        const v001 = vertexAt(ix, iy, iz + 1);
-        const v101 = vertexAt(ix + 1, iy, iz + 1);
-        const v011 = vertexAt(ix, iy + 1, iz + 1);
-        const v111 = vertexAt(ix + 1, iy + 1, iz + 1);
-        const pattern = [
-          [v000, v100, v110, v111],
-          [v000, v110, v010, v111],
-          [v000, v010, v011, v111],
-          [v000, v011, v001, v111],
-          [v000, v001, v101, v111],
-          [v000, v101, v100, v111],
-        ];
-        const region = cellRegion[cellIndex(ix, iy, iz)]!;
-        for (const tet of pattern) {
-          tets.push(...tet);
-          tetRegions.push(region);
-        }
-      }
-    }
-  }
-
   // Facet inventory: every tet face, deduplicated by sorted vertex triple.
   // Interior faces shared by two tets appear once; exterior faces once.
   const TET_FACES = [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]] as const;
@@ -876,6 +862,61 @@ export function buildFEMMesh(ir: ModelIR, meshSizeM: number, port?: FEMPortTermi
       const crossLen = Math.hypot(cross[0], cross[1], cross[2]);
       if (crossLen > 0) {
         const planeNormal: Vec3 = [cross[0] / crossLen, cross[1] / crossLen, cross[2] / crossLen];
+        const inPlane = (f: number): boolean => {
+          for (let k = 0; k < 3; k += 1) {
+            const v = vertexCoord(facetVerts[f * 3 + k]!);
+            const d =
+              (v[0] - pa[0]) * planeNormal[0] +
+              (v[1] - pa[1]) * planeNormal[1] +
+              (v[2] - pa[2]) * planeNormal[2];
+            if (Math.abs(d) > COPLANAR_TOL_M) return false;
+          }
+          return true;
+        };
+        // Decontaminate the seed set: the distance tolerance can admit
+        // facets on faces perpendicular to the terminal face — e.g. the
+        // side faces of a thin conductor whose half-width is within tol
+        // of the terminal (a 1 mm bar with tol = 0.5 mm seeds its side
+        // faces at exactly the tolerance). Those facets corrupt any
+        // consumer that derives the port axis from the facet set: the
+        // Rust solver derives its terminals from facet centroids, so
+        // side facets tilt its axis and stretch its gap length,
+        // inflating |Zin| ~2.8x on a 1 mm-bar dipole while the TS
+        // solve, which uses the true terminal coords, stays clean.
+        // Drop off-plane seeds that are edge-connected to the nearest
+        // facet — the side faces of the terminal's own conductor —
+        // but KEEP off-plane seeds on faces disconnected from it, so
+        // a terminal between two conductors still trips the
+        // multi-component ambiguity check below. The nearest facet is
+        // trivially coplanar with its own plane, so this never empties
+        // the set.
+        const seedEdgeToFacets = new Map<string, number[]>();
+        for (const f of seedFacets) {
+          const vs = [facetVerts[f * 3]!, facetVerts[f * 3 + 1]!, facetVerts[f * 3 + 2]!].sort((x, y) => x - y);
+          for (const [p, q] of [[vs[0], vs[1]], [vs[1], vs[2]], [vs[0], vs[2]]] as const) {
+            const key = `${p},${q}`;
+            const list = seedEdgeToFacets.get(key) ?? [];
+            list.push(f);
+            seedEdgeToFacets.set(key, list);
+          }
+        }
+        const reachable = new Set<number>([nearest]);
+        const reachStack = [nearest];
+        while (reachStack.length > 0) {
+          const f = reachStack.pop()!;
+          const vs = [facetVerts[f * 3]!, facetVerts[f * 3 + 1]!, facetVerts[f * 3 + 2]!].sort((x, y) => x - y);
+          for (const [p, q] of [[vs[0], vs[1]], [vs[1], vs[2]], [vs[0], vs[2]]] as const) {
+            for (const neighbor of seedEdgeToFacets.get(`${p},${q}`) ?? []) {
+              if (!reachable.has(neighbor)) {
+                reachable.add(neighbor);
+                reachStack.push(neighbor);
+              }
+            }
+          }
+        }
+        const cleanSeeds = seedFacets.filter((f) => inPlane(f) || !reachable.has(f));
+        candidates.length = 0;
+        for (const f of cleanSeeds) candidates.push(boundaryIndexOfFacet[f]!);
         // Completion applies only when the seed face fronts the port gap,
         // i.e. its normal is (near-)parallel to the port axis, as for the
         // facing faces of a probe feed. A terminal on a face that *contains*
@@ -887,17 +928,6 @@ export function buildFEMMesh(ir: ModelIR, meshSizeM: number, port?: FEMPortTermi
             planeNormal[0] * portDir[0] + planeNormal[1] * portDir[1] + planeNormal[2] * portDir[2],
           ) > 0.5;
         if (frontsGap) {
-          const inPlane = (f: number): boolean => {
-            for (let k = 0; k < 3; k += 1) {
-              const v = vertexCoord(facetVerts[f * 3 + k]!);
-              const d =
-                (v[0] - pa[0]) * planeNormal[0] +
-                (v[1] - pa[1]) * planeNormal[1] +
-                (v[2] - pa[2]) * planeNormal[2];
-              if (Math.abs(d) > COPLANAR_TOL_M) return false;
-            }
-            return true;
-          };
           // Edge adjacency among growth-eligible facets (facetVerts indices).
           const growthEdgeToFacets = new Map<string, number[]>();
           for (let f = 0; f < facetCount; f += 1) {
@@ -910,8 +940,8 @@ export function buildFEMMesh(ir: ModelIR, meshSizeM: number, port?: FEMPortTermi
               growthEdgeToFacets.set(key, list);
             }
           }
-          const grownVisited = new Set<number>(seedFacets);
-          const grownStack = [...seedFacets];
+          const grownVisited = new Set<number>(cleanSeeds);
+          const grownStack = [...cleanSeeds];
           while (grownStack.length > 0) {
             const f = grownStack.pop()!;
             const vs = [facetVerts[f * 3]!, facetVerts[f * 3 + 1]!, facetVerts[f * 3 + 2]!].sort((x, y) => x - y);
@@ -1022,4 +1052,112 @@ export function buildFEMMesh(ir: ModelIR, meshSizeM: number, port?: FEMPortTermi
     },
     warnings,
   };
+}
+
+export function buildFEMMesh(ir: ModelIR, meshSizeM: number, port?: FEMPortTerminals): FEMMeshArtifact {
+  const prepared = prepareFEMMeshInputs(ir, meshSizeM, port);
+  const { boxes, sheets, effectiveHints } = prepared;
+  const planes = computeTensorPlanes(prepared.allBoxes, sheets, effectiveHints, meshSizeM);
+
+  const nx = planes[0]!.length - 1;
+  const ny = planes[1]!.length - 1;
+  const nz = planes[2]!.length - 1;
+  const vertexAt = (ix: number, iy: number, iz: number): number => iz * (ny + 1) * (nx + 1) + iy * (nx + 1) + ix;
+  const vertices = new Float64Array((nx + 1) * (ny + 1) * (nz + 1) * 3);
+  for (let iz = 0; iz <= nz; iz += 1) {
+    for (let iy = 0; iy <= ny; iy += 1) {
+      for (let ix = 0; ix <= nx; ix += 1) {
+        const v = vertexAt(ix, iy, iz) * 3;
+        vertices[v] = planes[0]![ix]!;
+        vertices[v + 1] = planes[1]![iy]!;
+        vertices[v + 2] = planes[2]![iz]!;
+      }
+    }
+  }
+  const vertexCoord = (index: number): Vec3 => [vertices[index * 3]!, vertices[index * 3 + 1]!, vertices[index * 3 + 2]!];
+
+  // Cells: each brick belongs to exactly one region (innermost box wins; the
+  // airbox catches the rest). Boxes never overlap, so this is unambiguous.
+  const cellRegion: number[] = [];
+  let minQuality = 1;
+  const warnings: string[] = [];
+  for (let iz = 0; iz < nz; iz += 1) {
+    for (let iy = 0; iy < ny; iy += 1) {
+      for (let ix = 0; ix < nx; ix += 1) {
+        const x0 = planes[0]![ix]!;
+        const x1 = planes[0]![ix + 1]!;
+        const y0 = planes[1]![iy]!;
+        const y1 = planes[1]![iy + 1]!;
+        const z0 = planes[2]![iz]!;
+        const z1 = planes[2]![iz + 1]!;
+        const centroid: Vec3 = [(x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2];
+        let region = FEM_REGION_AIR;
+        for (const box of boxes) {
+          if (
+            centroid[0] > box.min[0]! && centroid[0] < box.max[0]! &&
+            centroid[1] > box.min[1]! && centroid[1] < box.max[1]! &&
+            centroid[2] > box.min[2]! && centroid[2] < box.max[2]!
+          ) {
+            region = box.attribute;
+            break;
+          }
+        }
+        const dx = x1 - x0;
+        const dy = y1 - y0;
+        const dz = z1 - z0;
+        minQuality = Math.min(minQuality, Math.min(dx, dy, dz) / Math.max(dx, dy, dz));
+        cellRegion.push(region);
+      }
+    }
+  }
+  if (minQuality < 0.2) {
+    warnings.push(
+      `Mesh contains high-aspect-ratio cells (min quality ${minQuality.toFixed(3)}); thin features may degrade solver conditioning.`,
+    );
+  }
+
+  // Six tetrahedra per cell (Kuhn subdivision along the v000->v111 diagonal).
+  // All cells share the same diagonal direction, so face triangulations match
+  // across neighboring cells and the mesh is conforming.
+  const tets: number[] = [];
+  const tetRegions: number[] = [];
+  const cellIndex = (ix: number, iy: number, iz: number): number => iz * ny * nx + iy * nx + ix;
+  for (let iz = 0; iz < nz; iz += 1) {
+    for (let iy = 0; iy < ny; iy += 1) {
+      for (let ix = 0; ix < nx; ix += 1) {
+        const v000 = vertexAt(ix, iy, iz);
+        const v100 = vertexAt(ix + 1, iy, iz);
+        const v010 = vertexAt(ix, iy + 1, iz);
+        const v110 = vertexAt(ix + 1, iy + 1, iz);
+        const v001 = vertexAt(ix, iy, iz + 1);
+        const v101 = vertexAt(ix + 1, iy, iz + 1);
+        const v011 = vertexAt(ix, iy + 1, iz + 1);
+        const v111 = vertexAt(ix + 1, iy + 1, iz + 1);
+        const pattern = [
+          [v000, v100, v110, v111],
+          [v000, v110, v010, v111],
+          [v000, v010, v011, v111],
+          [v000, v011, v001, v111],
+          [v000, v001, v101, v111],
+          [v000, v101, v100, v111],
+        ];
+        const region = cellRegion[cellIndex(ix, iy, iz)]!;
+        for (const tet of pattern) {
+          tets.push(...tet);
+          tetRegions.push(region);
+        }
+      }
+    }
+  }
+
+  return finishFEMMesh({
+    vertices,
+    tets,
+    tetRegions,
+    minQuality,
+    warnings,
+    prepared,
+    port,
+    meshSizeM,
+  });
 }

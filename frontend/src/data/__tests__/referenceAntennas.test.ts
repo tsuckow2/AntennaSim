@@ -1,0 +1,109 @@
+import { describe, expect, it } from "vitest";
+import { executeParametricScript } from "../../dsl/executor";
+import { validateFEMSweep } from "../../engine/fem";
+import { REFERENCE_ANTENNAS } from "../referenceAntennas";
+
+function hasErrorDiagnostic(diagnostics: { severity?: string }[]): boolean {
+  return diagnostics.some((d) => d.severity === "error");
+}
+
+describe("reference antennas catalog", () => {
+  it("has 14 numbered report antennas plus 4 explicitly additional cards", () => {
+    expect(REFERENCE_ANTENNAS.filter((a) => a.kind === "numbered")).toHaveLength(14);
+    expect(REFERENCE_ANTENNAS.filter((a) => a.kind === "additional")).toHaveLength(4);
+    expect(REFERENCE_ANTENNAS).toHaveLength(18);
+  });
+
+  it("has unique ids and non-empty titles and sources", () => {
+    const ids = REFERENCE_ANTENNAS.map((a) => a.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    for (const entry of REFERENCE_ANTENNAS) {
+      expect(entry.title.trim().length).toBeGreaterThan(0);
+      expect(entry.source.trim().length).toBeGreaterThan(0);
+      expect(Array.isArray(entry.assumptions)).toBe(true);
+      expect(Array.isArray(entry.notes)).toBe(true);
+    }
+  });
+
+  it("keeps expected values and bars well-formed", () => {
+    for (const entry of REFERENCE_ANTENNAS) {
+      for (const value of Object.values(entry.expected)) {
+        if (value != null) expect(Number.isFinite(value)).toBe(true);
+      }
+      const bars = entry.bars;
+      if (bars.f0TolerancePct != null) {
+        expect(bars.f0TolerancePct).toBeGreaterThan(0);
+        expect(bars.f0TolerancePct).toBeLessThan(1);
+      }
+      if (bars.rinRangeOhms != null) {
+        expect(bars.rinRangeOhms[0]).toBeLessThan(bars.rinRangeOhms[1]);
+      }
+      if (bars.s11MaxDb != null) expect(bars.s11MaxDb).toBeLessThan(0);
+      if (bars.bandwidthRangeMhz != null) {
+        expect(bars.bandwidthRangeMhz[0]).toBeLessThan(bars.bandwidthRangeMhz[1]);
+      }
+    }
+  });
+
+  it("gives gap/pending entries no model and a non-empty missing list", () => {
+    for (const entry of REFERENCE_ANTENNAS) {
+      if (entry.status === "modeled") {
+        expect(entry.dslSource).toBeDefined();
+      } else {
+        expect(entry.dslSource).toBeUndefined();
+        expect(entry.gap?.missing.length).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it("gives modeled entries valid sweep bands containing their expected f0", () => {
+    for (const entry of REFERENCE_ANTENNAS.filter((a) => a.status === "modeled")) {
+      expect(entry.sweepBand).toBeDefined();
+      expect(entry.meshOptions?.length).toBeGreaterThan(0);
+      for (const option of entry.meshOptions!) {
+        expect(option.meshSizeM).toBeGreaterThan(0);
+        validateFEMSweep(entry.sweepBand!.startMhz, entry.sweepBand!.stopMhz, option.steps);
+      }
+      if (entry.expected.f0Mhz != null) {
+        expect(entry.expected.f0Mhz).toBeGreaterThanOrEqual(entry.sweepBand!.startMhz);
+        expect(entry.expected.f0Mhz).toBeLessThanOrEqual(entry.sweepBand!.stopMhz);
+      }
+    }
+  });
+
+  it("builds ModelIR without error for every modeled DSL, including param options", async () => {
+    for (const entry of REFERENCE_ANTENNAS.filter((a) => a.status === "modeled")) {
+      const base = await executeParametricScript(entry.dslSource!, entry.dslParams);
+      expect(base.ir).toBeDefined();
+      expect(hasErrorDiagnostic(base.diagnostics as { severity?: string }[])).toBe(false);
+      if (entry.paramSelect) {
+        for (const option of entry.paramSelect.options) {
+          const variant = await executeParametricScript(entry.dslSource!, {
+            [entry.paramSelect.key]: option.value,
+          });
+          expect(variant.ir).toBeDefined();
+          expect(hasErrorDiagnostic(variant.diagnostics as { severity?: string }[])).toBe(false);
+        }
+      }
+    }
+  });
+
+  it("models the frozen 5.8 GHz DGS baseline with its stated depth assumption", () => {
+    const dgs = REFERENCE_ANTENNAS.find((a) => a.id === "dgs-58");
+    expect(dgs?.status).toBe("modeled");
+    expect(dgs?.dslSource).toBeDefined();
+    expect(dgs?.expected.f0Mhz).toBe(5950);
+    expect(dgs?.gap).toBeUndefined();
+    // The depth is an openly stated assumption now, not a gap: the entry
+    // must say 2.5 mm somewhere in its assumptions, and the standing
+    // result must carry the pinned ~5151 MHz crossing.
+    expect(dgs?.assumptions.join(" ")).toMatch(/2\.5 mm/);
+    expect(dgs?.standingResult).toMatch(/5151/);
+  });
+
+  it("flags AN-SOF with its standing triple-miss note instead of a chip input", () => {
+    const ansof = REFERENCE_ANTENNAS.find((a) => a.id === "ansof");
+    expect(ansof?.uncertaintyNote).toMatch(/triple miss/);
+    expect(ansof?.standingResult).toMatch(/2227\.1/);
+  });
+});

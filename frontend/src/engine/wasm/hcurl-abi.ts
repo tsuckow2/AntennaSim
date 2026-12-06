@@ -6,8 +6,8 @@ export const HCURL_RESPONSE_HEADER_BYTES = 104;
 export const HCURL_ENDIANNESS_SENTINEL = 0x12345678;
 
 export const HCURL_LIMITS = {
-  maxVertices: 350000,
-  maxTets: 2000000,
+  maxVertices: 800000,
+  maxTets: 4600000,
   maxPoints: 201,
   maxRequestBytes: 512 * 1024 * 1024,
   perFrequencyTimeoutMs: 30000,

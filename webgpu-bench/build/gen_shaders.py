@@ -19,6 +19,9 @@ for b in range(8,17): GROUP[b] = 1
 for b in [1,17,18]: GROUP[b] = 2
 for b in [19,20,21]: GROUP[b] = 3
 GROUP[28] = 3  # tangential-damping factor buffer (SHADER_DAMP)
+for b in (29, 30, 31): GROUP[b] = 3  # graded z-mesh: dzc/idzc/idzn
+for b in (32, 33, 34, 35, 36, 37): GROUP[b] = 3  # graded x/y-mesh: dxc/idxc/idxn/dyc/idyc/idyn
+GROUP[38] = GROUP[39] = GROUP[40] = GROUP[41] = 3  # port-field probe indices (round 8, misc)
 
 def renumber(wgsl):
     def sub(m):

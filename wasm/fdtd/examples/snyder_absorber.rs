@@ -1,7 +1,7 @@
 //! Full Snyder FDTD run with conductive absorber (no CPML).
 //! Uses the corrected Yee solver.
 
-use fdtd::geometry::build_snyder;
+use fdtd::geometry::{build_snyder, snyder_grid};
 use fdtd::grid::YeeGrid;
 use fdtd::material::Materials;
 use fdtd::solver::{update_e, update_h, apply_pec};
@@ -74,7 +74,7 @@ fn main() {
     println!("Snyder FDTD with corrected Yee + conductive absorber");
     println!("Grid: {}x{}x{}, dx={}mm", NX, NY, NZ, DX*1e3);
     
-    let mut grid = YeeGrid::new(NX, NY, NZ, DX, DY, DZ);
+    let mut grid = snyder_grid();
     let dt = grid.courant_dt(0.99);
     println!("dt = {:.3e} s", dt);
     

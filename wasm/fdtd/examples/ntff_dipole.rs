@@ -125,7 +125,17 @@ fn main() {
     println!("Zin(3 GHz) = {zre:.2} + j{zim:.2} ohm");
 
     let flux = ntff.box_flux(0);
+    for (nt, np) in [(45usize, 90usize), (91, 180), (181, 360)] {
+        let (dlin, dbi, prad, th, ph) = ntff.directivity(0, nt, np);
+        println!(
+            "grid {nt}x{np}: sphere Prad={prad:.4e} W  flux/sphere={:.3}  Dmax = {dbi:.2} dBi (lin {dlin:.3}) at theta={:.1} phi={:.1}",
+            flux / prad,
+            th.to_degrees(),
+            ph.to_degrees()
+        );
+    }
     let (dlin, dbi, prad, th, ph) = ntff.directivity(0, 91, 180);
+    let _ = (dlin, dbi, prad, th, ph);
     println!(
         "NTFF dipole: box flux={flux:.4e} W  sphere Prad={prad:.4e} W  ratio={:.3}",
         flux / prad

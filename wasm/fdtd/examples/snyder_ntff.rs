@@ -17,8 +17,7 @@
 
 use fdtd::cpml::PmlFaceData;
 use fdtd::cpml::Cpml;
-use fdtd::geometry::{build_snyder, DX, DY, DZ, NX, NY, NZ, X0, Y0, Z0};
-use fdtd::grid::YeeGrid;
+use fdtd::geometry::{build_snyder, snyder_grid, NX, NY, NZ};
 use fdtd::material::Materials;
 use fdtd::ntff::{Ntff, NtffBox};
 use fdtd::solver::Fdtd;
@@ -89,6 +88,16 @@ fn save_ckpt(path: &str, sim: &Fdtd, ntff: &Ntff, step_done: usize, n_steps: usi
     let (nsteps, acc) = ntff.export_state();
     buf.extend_from_slice(&(nsteps as u64).to_le_bytes());
     put_f64s(&mut buf, &acc);
+    // Phase 3a: ADE ψ trailer, appended only when the ADE form is
+    // active (CPML_FORM=ade). Correction-form checkpoints are
+    // byte-identical to before; the loader under the ADE form
+    // requires the trailer and fails loudly without it.
+    if let Some(psi) = sim.cpml.ade_psi_snapshot() {
+        buf.extend_from_slice(&(psi.len() as u64).to_le_bytes());
+        for a in &psi {
+            put_f32s(&mut buf, a);
+        }
+    }
     let tmp = format!("{path}.tmp");
     std::fs::write(&tmp, &buf).expect("write ckpt");
     std::fs::rename(&tmp, path).expect("rename ckpt");
@@ -108,7 +117,7 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(2000);
 
-    let grid = YeeGrid::new(NX, NY, NZ, DX, DY, DZ);
+    let grid = snyder_grid();
     let dt = grid.courant_dt(cfl);
     let mut mat = Materials::vacuum(NX, NY, NZ, dt);
     let (feed, _wire) = build_snyder(&grid, &mut mat, dt);
@@ -130,7 +139,9 @@ fn main() {
     let mut ntff = Ntff::new(
         &sim.grid,
         NtffBox { i0: 13, i1: 219, j0: 13, j1: 219, k0: 13, k1: 48 },
-        (X0 as f64, Y0 as f64, Z0 as f64),
+        // The Snyder grid carries absolute x/y/z positions (x0=y0=-58 mm),
+        // so the origin offset is zero.
+        (0.0, 0.0, 0.0),
         ntff_freqs.clone(),
         dt,
     );
@@ -175,10 +186,16 @@ fn main() {
                     b_h: vec![],
                     a_h: vec![],
                     kinv: vec![],
+                    sigma: vec![],
                     psi_a: rd.f32s(),
                     psi_b: rd.f32s(),
                     psi_c: rd.f32s(),
                     psi_d: rd.f32s(),
+                    bt_u: vec![],
+                    at_u: vec![],
+                    bt_v: vec![],
+                    at_v: vec![],
+                    psi_t: vec![],
                 });
             }
             sim.cpml.restore_psi(&snap);
@@ -189,6 +206,18 @@ fn main() {
             let ns = rd.u64() as usize;
             let acc = rd.f64s();
             ntff.import_state(ns, &acc);
+            if sim.cpml.ade_enabled() {
+                assert!(
+                    rd.p < bytes.len(),
+                    "CPML_FORM=ade but checkpoint has no ADE state trailer; refusing to resume"
+                );
+                let nt = rd.u64() as usize;
+                let mut terms = Vec::with_capacity(nt);
+                for _ in 0..nt {
+                    terms.push(rd.f32s());
+                }
+                sim.cpml.ade_restore_psi(&terms);
+            }
             start = step_done;
             println!("RESUMED from checkpoint at step {start}/{n_steps}");
         } else {

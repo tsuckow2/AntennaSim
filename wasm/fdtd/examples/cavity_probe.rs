@@ -46,7 +46,12 @@ fn main() {
 
     // Geometry overrides for bisection experiments (defaults = the
     // efs fixture): CAVITY_SUBCELLS (substrate layers), CAVITY_KG
-    // (ground plane k), CAVITY_NZ (grid depth).
+    // (ground plane k), CAVITY_NZ (grid depth). Round-4 bulk-mode
+    // discriminator (2026-10-29): CAVITY_SUB_LAYERS thins the
+    // substrate without touching dz — the patch plane drops to
+    // k_ground + sub_layers and the dielectric box ends at
+    // sub_h = DZ * sub_layers. Default off (sub_layers == subcells):
+    // the port-free cavity is reproduced exactly.
     let subcells: usize = std::env::var("CAVITY_SUBCELLS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -61,8 +66,18 @@ fn main() {
         .unwrap_or(121);
     let DZ: f32 = SUB_H / subcells as f32;
     let Z0: f32 = -(k_ground as f32 + 0.5) * DZ;
-    let k_patch = k_ground + subcells;
-    let rec_k = k_ground + subcells / 2;
+    let sub_layers: usize = std::env::var("CAVITY_SUB_LAYERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(subcells);
+    let sub_h: f32 = DZ * sub_layers as f32;
+    if sub_layers != subcells {
+        println!(
+            "CAVITY_SUB_LAYERS: thinned substrate {sub_layers} layers, sub_h={sub_h:.4e} m, dz unchanged"
+        );
+    }
+    let k_patch = k_ground + sub_layers;
+    let rec_k = k_ground + sub_layers / 2;
 
     let grid = YeeGrid::new(NX, NY, NZ, DX, DY, DZ);
     let dt = grid.courant_dt(cfl);
@@ -71,7 +86,7 @@ fn main() {
     // Substrate dielectric — same box tests as efs_patch.rs.
     for k in 0..NZ {
         let zc = (k as f32 + 0.5) * DZ + Z0;
-        if zc <= 0.0 || zc >= SUB_H {
+        if zc <= 0.0 || zc >= sub_h {
             continue;
         }
         for j in 0..NY {
@@ -89,7 +104,7 @@ fn main() {
     }
     for k in 0..NZ {
         let zc = (k as f32 + 0.5) * DZ + Z0;
-        if zc <= 0.0 || zc >= SUB_H {
+        if zc <= 0.0 || zc >= sub_h {
             continue;
         }
         for j in 0..=NY {
@@ -107,7 +122,7 @@ fn main() {
     }
     for k in 0..NZ {
         let z = k as f32 * DZ + Z0;
-        if z < 0.0 || z >= SUB_H {
+        if z < 0.0 || z >= sub_h {
             continue;
         }
         for j in 0..NY {
@@ -193,6 +208,24 @@ fn main() {
         }
     }
 
+    // CAVITY_PIN=1 (2026-10-26, efs pin A/B ringdown): install the
+    // driven fixture's PEC feed pin — Ez PEC at the feed column
+    // (27,30) for k in (k_ground+2)..=k_patch, exactly as
+    // efs_patch.rs builds it for the span-1 port (gap cell
+    // k_ground+1 stays dielectric; here it is simply unexcited
+    // cavity). Default off: the port-free cavity is unchanged, so
+    // the 2026-10-23 §7 ringdown runs remain bit-reproducible.
+    if std::env::var("CAVITY_PIN").is_ok() {
+        for k in (k_ground + 2)..=k_patch {
+            mat.set_pec(2, grid.ez_idx(27, 30, k));
+        }
+        println!(
+            "CAVITY_PIN: PEC pin at Ez (27,30), k={}..={}",
+            k_ground + 2,
+            k_patch
+        );
+    }
+
     let mut g = grid;
     // Mask audit: actual PEC extents at the patch plane.
     {
@@ -262,7 +295,11 @@ fn main() {
 
     let n_steps = (t_end_ns * 1e-9 / dt).ceil() as usize;
     println!("dt={dt:.4e} steps={n_steps} cfl={cfl}");
-    let mut out = String::new();
+    // Probe columns (2026-10-22, efs hypothesis-3 discriminator):
+    // feed column (27,30) x=-6mm y=0; patch centre (30,30) x=0 y=0;
+    // legacy blob site (35,30) x=+10mm; legacy edge (45,30) x=+30mm.
+    println!("probes: ez(27,30)=feed ez(30,30)=centre ez(35,30)=blob ez(45,30)=edge, rec_k={rec_k}");
+    let mut out = String::from("step,ez_feed,ez_centre,ez_blob,ez_edge\n");
     let mut map = String::new();
     for n in 0..n_steps {
         update_h(&mut g, dt);
@@ -271,8 +308,10 @@ fn main() {
         cpml.correct_e(&mut g, &mat.cb_x, &mat.cb_y, &mat.cb_z);
         apply_pec(&mut g, &mat);
         out.push_str(&format!(
-            "{},{:.6e},{:.6e}\n",
+            "{},{:.6e},{:.6e},{:.6e},{:.6e}\n",
             n,
+            g.ez[g.ez_idx(27, 30, rec_k)],
+            g.ez[g.ez_idx(30, 30, rec_k)],
             g.ez[g.ez_idx(35, 30, rec_k)],
             g.ez[g.ez_idx(45, 30, rec_k)]
         ));
@@ -306,7 +345,9 @@ fn main() {
         }
         map.push('\n');
     }
-    std::fs::write("/tmp/cavity.csv", out).expect("write cavity series");
-    std::fs::write("/tmp/cavity_map.csv", map).expect("write cavity map");
-    println!("wrote /tmp/cavity.csv and /tmp/cavity_map.csv");
+    let out_path = std::env::var("CAVITY_OUT").unwrap_or_else(|_| "/tmp/cavity.csv".into());
+    let map_path = std::env::var("CAVITY_MAP_OUT").unwrap_or_else(|_| "/tmp/cavity_map.csv".into());
+    std::fs::write(&out_path, out).expect("write cavity series");
+    std::fs::write(&map_path, map).expect("write cavity map");
+    println!("wrote {out_path} and {map_path}");
 }

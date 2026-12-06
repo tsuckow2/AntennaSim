@@ -74,6 +74,21 @@ fn main() {
     let NZ: usize = 30 * subcells + 1;
     let DZ: f32 = SUB_H / subcells as f32;
     let Z0: f32 = -(k_ground as f32 + 0.5) * DZ;
+    // Round-4 bulk-mode discriminator (2026-10-29): EFS_SUB_LAYERS
+    // thins the substrate without touching dz — the patch plane drops
+    // to k_ground + sub_layers and the dielectric box ends at
+    // sub_h = DZ * sub_layers. Default off (sub_layers == subcells):
+    // the stock fixture is reproduced exactly.
+    let sub_layers: usize = std::env::var("EFS_SUB_LAYERS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(subcells);
+    let sub_h: f32 = DZ * sub_layers as f32;
+    if sub_layers != subcells {
+        println!(
+            "EFS_SUB_LAYERS: thinned substrate {sub_layers} layers, sub_h={sub_h:.4e} m, dz unchanged"
+        );
+    }
 
     let grid = YeeGrid::new(NX, NY, NZ, DX, DY, DZ);
     let cfl: f32 = std::env::var("EFS_CFL")
@@ -85,13 +100,14 @@ fn main() {
     println!("dt = {dt:.4e} s  (cfl {cfl}, no thin wire)");
 
     // Snyder index arithmetic: ground Ex/Ey plane k_ground (z=0), patch
-    // k_patch = k_ground + subcells (z=1.524), source gap cell Ez
-    // k_ground+1, post Ez above it up to k_patch.
-    let k_patch = k_ground + subcells;
+    // k_patch = k_ground + sub_layers (z=sub_h; stock: sub_layers ==
+    // subcells, z=1.524), source gap cell Ez k_ground+1, post Ez above
+    // it up to k_patch.
+    let k_patch = k_ground + sub_layers;
     let z_ex = |k: usize| (k as f32 + 0.5) * DZ + Z0;
     assert!(z_ex(k_ground).abs() < 1e-6, "ground plane at {}", z_ex(k_ground));
     assert!(
-        (z_ex(k_patch) - SUB_H).abs() < 1e-6,
+        (z_ex(k_patch) - sub_h).abs() < 1e-6,
         "patch plane at {}",
         z_ex(k_patch)
     );
@@ -102,7 +118,7 @@ fn main() {
     //     same convention as build_snyder) ---
     for k in 0..NZ {
         let zc = (k as f32 + 0.5) * DZ + Z0; // Ex/Ey plane height
-        if zc <= 0.0 || zc >= SUB_H {
+        if zc <= 0.0 || zc >= sub_h {
             continue;
         }
         for j in 0..NY {
@@ -120,7 +136,7 @@ fn main() {
     }
     for k in 0..NZ {
         let zc = (k as f32 + 0.5) * DZ + Z0;
-        if zc <= 0.0 || zc >= SUB_H {
+        if zc <= 0.0 || zc >= sub_h {
             continue;
         }
         for j in 0..=NY {
@@ -138,7 +154,7 @@ fn main() {
     }
     for k in 0..NZ {
         let z = k as f32 * DZ + Z0; // Ez cell bottom edge
-        if z < 0.0 || z >= SUB_H {
+        if z < 0.0 || z >= sub_h {
             continue;
         }
         for j in 0..NY {

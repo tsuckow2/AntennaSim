@@ -1034,6 +1034,10 @@ impl Cpml {
                 mpml_ratio
             }
         };
+        // Each face's σ grading uses the cell size along that face's
+        // normal axis at THAT face (the outermost cell); for a graded
+        // mesh the PML cells sit in the coarse outer region, so the
+        // outermost cell size is the face's delta.
         // Cyclic tangential axes (u, v) per face normal n.
         let uv = [(1u8, 2u8), (2, 0), (0, 1)];
         let mut faces = Vec::with_capacity(6);
@@ -1043,7 +1047,7 @@ impl Cpml {
             npml,
             g.ny,
             g.nz,
-            g.dx,
+            g.dxc[0],
             dt,
             ratio_for(uv[0].0),
             ratio_for(uv[0].1),
@@ -1054,7 +1058,7 @@ impl Cpml {
             npml,
             g.ny,
             g.nz,
-            g.dx,
+            g.dxc[g.nx - 1],
             dt,
             ratio_for(uv[0].0),
             ratio_for(uv[0].1),
@@ -1065,7 +1069,7 @@ impl Cpml {
             npml,
             g.nx,
             g.nz,
-            g.dy,
+            g.dyc[0],
             dt,
             ratio_for(uv[1].0),
             ratio_for(uv[1].1),
@@ -1076,7 +1080,7 @@ impl Cpml {
             npml,
             g.nx,
             g.nz,
-            g.dy,
+            g.dyc[g.ny - 1],
             dt,
             ratio_for(uv[1].0),
             ratio_for(uv[1].1),
@@ -1087,7 +1091,7 @@ impl Cpml {
             npml,
             g.nx,
             g.ny,
-            g.dz,
+            g.dzc[0],
             dt,
             ratio_for(uv[2].0),
             ratio_for(uv[2].1),
@@ -1098,7 +1102,7 @@ impl Cpml {
             npml,
             g.nx,
             g.ny,
-            g.dz,
+            g.dzc[g.nz - 1],
             dt,
             ratio_for(uv[2].0),
             ratio_for(uv[2].1),
@@ -1337,7 +1341,7 @@ impl Cpml {
     ) {
         let f = &mut self.faces[fi];
         let nx = g.nx;
-        let dx = g.dx;
+        
         for p in 0..npml {
             let be = f.b_e[p];
             let ae = f.a_e[p];
@@ -1350,7 +1354,7 @@ impl Cpml {
                     // dHz/dx as update_e pairs it with Ey(ie):
                     // (hz[ie] − hz[ie−1])/dx, 0 outside.
                     let hz_lo = if ie > 0 { g.hz[g.hz_idx(ie - 1, j, k)] } else { 0.0 };
-                    let dhzdx = (g.hz[g.hz_idx(ie, j, k)] - hz_lo) / dx;
+                    let dhzdx = (g.hz[g.hz_idx(ie, j, k)] - hz_lo) * g.idxc[ie];
                     let pi = f.psi_idx(p, j, k);
                     let psi = be * f.psi_a[pi] + ae * dhzdx;
                     f.psi_a[pi] = psi;
@@ -1360,7 +1364,7 @@ impl Cpml {
                     // Ez: dHy/dx as update_e pairs it with Ez(ie):
                     // (hy[ie] − hy[ie−1])/dx, 0 outside.
                     let hy_lo = if ie > 0 { g.hy[g.hy_idx(ie - 1, j, k)] } else { 0.0 };
-                    let dhydx = (g.hy[g.hy_idx(ie, j, k)] - hy_lo) / dx;
+                    let dhydx = (g.hy[g.hy_idx(ie, j, k)] - hy_lo) * g.idxc[ie];
                     let psi2 = be * f.psi_b[pi] + ae * dhydx;
                     f.psi_b[pi] = psi2;
                     let ei2 = g.ez_idx(ie, j, k);
@@ -1385,7 +1389,7 @@ impl Cpml {
     ) {
         let f = &mut self.faces[fi];
         let ny = g.ny;
-        let dy = g.dy;
+        
         for p in 0..npml {
             let be = f.b_e[p];
             let ae = f.a_e[p];
@@ -1397,7 +1401,7 @@ impl Cpml {
                     // Ex: dHz/dy as update_e pairs it with Ex(je):
                     // (hz[je] − hz[je−1])/dy, 0 outside.
                     let hz_lo = if je > 0 { g.hz[g.hz_idx(i, je - 1, k)] } else { 0.0 };
-                    let dhzdy = (g.hz[g.hz_idx(i, je, k)] - hz_lo) / dy;
+                    let dhzdy = (g.hz[g.hz_idx(i, je, k)] - hz_lo) * g.idyc[je];
                     let pi = f.psi_idx(p, i, k);
                     let psi = be * f.psi_a[pi] + ae * dhzdy;
                     f.psi_a[pi] = psi;
@@ -1408,7 +1412,7 @@ impl Cpml {
                     g.ex[ei] += cb_x[ei] * (omk * dhzdy - psi);
 
                     let hx_lo = if je > 0 { g.hx[g.hx_idx(i, je - 1, k)] } else { 0.0 };
-                    let dhxdy = (g.hx[g.hx_idx(i, je, k)] - hx_lo) / dy;
+                    let dhxdy = (g.hx[g.hx_idx(i, je, k)] - hx_lo) * g.idyc[je];
                     let psi2 = be * f.psi_b[pi] + ae * dhxdy;
                     f.psi_b[pi] = psi2;
                     let ei2 = g.ez_idx(i, je, k);
@@ -1433,7 +1437,6 @@ impl Cpml {
     ) {
         let f = &mut self.faces[fi];
         let nz = g.nz;
-        let dz = g.dz;
         for p in 0..npml {
             let be = f.b_e[p];
             let ae = f.a_e[p];
@@ -1443,9 +1446,9 @@ impl Cpml {
                 for j in 0..ny {
                     let ke = if lo { p } else { nz - 1 - p };
                     // dHy/dz as update_e pairs it with Ex(ke):
-                    // (hy[ke] − hy[ke−1])/dz, 0 outside.
+                    // (hy[ke] − hy[ke−1])·idzc[ke], 0 outside.
                     let hy_lo = if ke > 0 { g.hy[g.hy_idx(i, j, ke - 1)] } else { 0.0 };
-                    let dhydz = (g.hy[g.hy_idx(i, j, ke)] - hy_lo) / dz;
+                    let dhydz = (g.hy[g.hy_idx(i, j, ke)] - hy_lo) * g.idzc[ke];
                     let pi = f.psi_idx(p, i, j);
                     let psi = be * f.psi_a[pi] + ae * dhydz;
                     f.psi_a[pi] = psi;
@@ -1453,7 +1456,7 @@ impl Cpml {
                     g.ex[ei] += cb_x[ei] * (-omk * dhydz + psi);
 
                     let hx_lo = if ke > 0 { g.hx[g.hx_idx(i, j, ke - 1)] } else { 0.0 };
-                    let dhxdz = (g.hx[g.hx_idx(i, j, ke)] - hx_lo) / dz;
+                    let dhxdz = (g.hx[g.hx_idx(i, j, ke)] - hx_lo) * g.idzc[ke];
                     let psi2 = be * f.psi_b[pi] + ae * dhxdz;
                     f.psi_b[pi] = psi2;
                     let ei2 = g.ey_idx(i, j, ke);
@@ -1512,7 +1515,7 @@ impl Cpml {
     ) {
         let f = &mut self.faces[fi];
         let nx = g.nx;
-        let dx = g.dx;
+        
         for p in 0..npml {
             let bh = f.b_h[p];
             let ah = f.a_h[p];
@@ -1528,7 +1531,7 @@ impl Cpml {
                     let e_hi = if ih + 1 < nx { g.ez[g.ez_idx(ih + 1, j, k)] } else { 0.0 };
                     let e_lo = if ih < nx { g.ez[g.ez_idx(ih, j, k)] } else { 0.0 };
                     // Hy: bracket has +∂Ez/∂x (s=+1): Δ = −c·(−(1−1/κ)·d + ψ).
-                    let dezdx = (e_hi - e_lo) / dx;
+                    let dezdx = (e_hi - e_lo) * g.idxn[(ih + 1).min(nx)];
                     let pi = f.psi_idx(p, j, k);
                     let psi = bh * f.psi_c[pi] + ah * dezdx;
                     f.psi_c[pi] = psi;
@@ -1539,7 +1542,7 @@ impl Cpml {
                     // (ey[ih+1] − ey[min(ih,nx−1)])/dx, out-of-range = 0.
                     let e2_hi = if ih + 1 < nx { g.ey[g.ey_idx(ih + 1, j, k)] } else { 0.0 };
                     let e2_lo = g.ey[g.ey_idx(ih.min(nx - 1), j, k)];
-                    let deydx = (e2_hi - e2_lo) / dx;
+                    let deydx = (e2_hi - e2_lo) * g.idxn[(ih + 1).min(nx)];
                     let psi2 = bh * f.psi_d[pi] + ah * deydx;
                     f.psi_d[pi] = psi2;
                     let hi2 = g.hz_idx(ih, j, k);
@@ -1562,7 +1565,7 @@ impl Cpml {
     ) {
         let f = &mut self.faces[fi];
         let ny = g.ny;
-        let dy = g.dy;
+        
         for p in 0..npml {
             let bh = f.b_h[p];
             let ah = f.a_h[p];
@@ -1575,7 +1578,7 @@ impl Cpml {
                     // (ez[jh+1] − ez[jh])/dy, out-of-range = 0.
                     let e_hi = if jh + 1 < ny { g.ez[g.ez_idx(i, jh + 1, k)] } else { 0.0 };
                     let e_lo = if jh < ny { g.ez[g.ez_idx(i, jh, k)] } else { 0.0 };
-                    let dezdy = (e_hi - e_lo) / dy;
+                    let dezdy = (e_hi - e_lo) * g.idyn[(jh + 1).min(ny)];
                     let pi = f.psi_idx(p, i, k);
                     let psi = bh * f.psi_c[pi] + ah * dezdy;
                     f.psi_c[pi] = psi;
@@ -1586,7 +1589,7 @@ impl Cpml {
                     // (ex[jh+1] − ex[min(jh,ny−1)])/dy, out-of-range = 0.
                     let e2_hi = if jh + 1 < ny { g.ex[g.ex_idx(i, jh + 1, k)] } else { 0.0 };
                     let e2_lo = g.ex[g.ex_idx(i, jh.min(ny - 1), k)];
-                    let dexdy = (e2_hi - e2_lo) / dy;
+                    let dexdy = (e2_hi - e2_lo) * g.idyn[(jh + 1).min(ny)];
                     let psi2 = bh * f.psi_d[pi] + ah * dexdy;
                     f.psi_d[pi] = psi2;
                     let hi2 = g.hz_idx(i, jh, k);
@@ -1610,7 +1613,6 @@ impl Cpml {
     ) {
         let f = &mut self.faces[fi];
         let nz = g.nz;
-        let dz = g.dz;
         for p in 0..npml {
             let bh = f.b_h[p];
             let ah = f.a_h[p];
@@ -1620,10 +1622,10 @@ impl Cpml {
                 for j in 0..ny {
                     let kh = if lo { p } else { nz - p };
                     // dEy/dz as update_h pairs it with Hx(kh):
-                    // (ey[kh+1] − ey[kh])/dz, out-of-range = 0.
+                    // (ey[kh+1] − ey[kh])·idzn[kh+1], out-of-range = 0.
                     let e_hi = if kh + 1 < nz { g.ey[g.ey_idx(i, j, kh + 1)] } else { 0.0 };
                     let e_lo = if kh < nz { g.ey[g.ey_idx(i, j, kh)] } else { 0.0 };
-                    let deydz = (e_hi - e_lo) / dz;
+                    let deydz = (e_hi - e_lo) * g.idzn[(kh + 1).min(nz)];
                     let pi = f.psi_idx(p, i, j);
                     let psi = bh * f.psi_c[pi] + ah * deydz;
                     f.psi_c[pi] = psi;
@@ -1635,7 +1637,7 @@ impl Cpml {
                     // (ex[kh+1] − ex[kh])/dz, out-of-range = 0.
                     let e2_hi = if kh + 1 < nz { g.ex[g.ex_idx(i, j, kh + 1)] } else { 0.0 };
                     let e2_lo = if kh < nz { g.ex[g.ex_idx(i, j, kh)] } else { 0.0 };
-                    let dexdz = (e2_hi - e2_lo) / dz;
+                    let dexdz = (e2_hi - e2_lo) * g.idzn[(kh + 1).min(nz)];
                     let psi2 = bh * f.psi_d[pi] + ah * dexdz;
                     f.psi_d[pi] = psi2;
                     let hi2 = g.hy_idx(i, j, kh);
@@ -1690,7 +1692,7 @@ impl Cpml {
     ) {
         let f = &mut self.faces[fi];
         let (nx, ny, nz) = (g.nx, g.ny, g.nz);
-        let (dy, dz) = (g.dy, g.dz);
+        
         for p in 0..npml {
             let ie = if lo { p } else { nx - 1 - p };
             let ih = if lo { p } else { nx - p };
@@ -1704,12 +1706,12 @@ impl Cpml {
                     }
                     let w = ramp_w(j, ny, npg, ramp) * ramp_w(k, nz, npg, ramp);
                     let hz_lo = if j > 0 { g.hz[g.hz_idx(ih, j - 1, k)] } else { 0.0 };
-                    let dhzdy = (g.hz[g.hz_idx(ih, j, k)] - hz_lo) / dy;
+                    let dhzdy = (g.hz[g.hz_idx(ih, j, k)] - hz_lo) * g.idyc[j];
                     let pi = f.psi_t_idx(p, j, k);
                     let psi0 = bu * f.psi_t[0][pi] + w * au * dhzdy;
                     f.psi_t[0][pi] = psi0;
                     let hy_lo = if k > 0 { g.hy[g.hy_idx(ih, j, k - 1)] } else { 0.0 };
-                    let dhydz = (g.hy[g.hy_idx(ih, j, k)] - hy_lo) / dz;
+                    let dhydz = (g.hy[g.hy_idx(ih, j, k)] - hy_lo) * g.idzc[k];
                     let psi1 = bv * f.psi_t[1][pi] + w * av * dhydz;
                     f.psi_t[1][pi] = psi1;
                     let ei = g.ex_idx(ih, j, k);
@@ -1724,7 +1726,7 @@ impl Cpml {
                     }
                     let w = ramp_w(j, ny + 1, npg, ramp) * ramp_w(k, nz, npg, ramp);
                     let hx_lo = if k > 0 { g.hx[g.hx_idx(ie, j, k - 1)] } else { 0.0 };
-                    let dhxdz = (g.hx[g.hx_idx(ie, j, k)] - hx_lo) / dz;
+                    let dhxdz = (g.hx[g.hx_idx(ie, j, k)] - hx_lo) * g.idzc[k];
                     let pi = f.psi_t_idx(p, j, k);
                     let psi2 = bv * f.psi_t[2][pi] + w * av * dhxdz;
                     f.psi_t[2][pi] = psi2;
@@ -1740,7 +1742,7 @@ impl Cpml {
                     }
                     let w = ramp_w(j, ny, npg, ramp) * ramp_w(k, nz + 1, npg, ramp);
                     let hx_lo = if j > 0 { g.hx[g.hx_idx(ie, j - 1, k)] } else { 0.0 };
-                    let dhxdy = (g.hx[g.hx_idx(ie, j, k)] - hx_lo) / dy;
+                    let dhxdy = (g.hx[g.hx_idx(ie, j, k)] - hx_lo) * g.idyc[j];
                     let pi = f.psi_t_idx(p, j, k);
                     let psi3 = bu * f.psi_t[3][pi] + w * au * dhxdy;
                     f.psi_t[3][pi] = psi3;
@@ -1769,7 +1771,7 @@ impl Cpml {
     ) {
         let f = &mut self.faces[fi];
         let (nx, ny, nz) = (g.nx, g.ny, g.nz);
-        let (dx, dz) = (g.dx, g.dz);
+        
         for p in 0..npml {
             let je = if lo { p } else { ny - 1 - p };
             let jh = if lo { p } else { ny - p };
@@ -1783,12 +1785,12 @@ impl Cpml {
                     }
                     let w = ramp_w(i, nx, npg, ramp) * ramp_w(k, nz, npg, ramp);
                     let hx_lo = if k > 0 { g.hx[g.hx_idx(i, jh, k - 1)] } else { 0.0 };
-                    let dhxdz = (g.hx[g.hx_idx(i, jh, k)] - hx_lo) / dz;
+                    let dhxdz = (g.hx[g.hx_idx(i, jh, k)] - hx_lo) * g.idzc[k];
                     let pi = f.psi_t_idx(p, i, k);
                     let psi0 = bu * f.psi_t[0][pi] + w * au * dhxdz;
                     f.psi_t[0][pi] = psi0;
                     let hz_lo = if i > 0 { g.hz[g.hz_idx(i - 1, jh, k)] } else { 0.0 };
-                    let dhzdx = (g.hz[g.hz_idx(i, jh, k)] - hz_lo) / dx;
+                    let dhzdx = (g.hz[g.hz_idx(i, jh, k)] - hz_lo) * g.idxc[i];
                     let psi1 = bv * f.psi_t[1][pi] + w * av * dhzdx;
                     f.psi_t[1][pi] = psi1;
                     let ei = g.ey_idx(i, jh, k);
@@ -1803,7 +1805,7 @@ impl Cpml {
                     }
                     let w = ramp_w(i, nx, npg, ramp) * ramp_w(k, nz + 1, npg, ramp);
                     let hy_lo = if i > 0 { g.hy[g.hy_idx(i - 1, je, k)] } else { 0.0 };
-                    let dhydx = (g.hy[g.hy_idx(i, je, k)] - hy_lo) / dx;
+                    let dhydx = (g.hy[g.hy_idx(i, je, k)] - hy_lo) * g.idxc[i];
                     let pi = f.psi_t_idx(p, i, k);
                     let psi2 = bv * f.psi_t[2][pi] + w * av * dhydx;
                     f.psi_t[2][pi] = psi2;
@@ -1819,7 +1821,7 @@ impl Cpml {
                     }
                     let w = ramp_w(i, nx + 1, npg, ramp) * ramp_w(k, nz, npg, ramp);
                     let hy_lo = if k > 0 { g.hy[g.hy_idx(i, je, k - 1)] } else { 0.0 };
-                    let dhydz = (g.hy[g.hy_idx(i, je, k)] - hy_lo) / dz;
+                    let dhydz = (g.hy[g.hy_idx(i, je, k)] - hy_lo) * g.idzc[k];
                     let pi = f.psi_t_idx(p, i, k);
                     let psi3 = bu * f.psi_t[3][pi] + w * au * dhydz;
                     f.psi_t[3][pi] = psi3;
@@ -1848,7 +1850,7 @@ impl Cpml {
     ) {
         let f = &mut self.faces[fi];
         let (nx, ny, nz) = (g.nx, g.ny, g.nz);
-        let (dx, dy) = (g.dx, g.dy);
+        
         for p in 0..npml {
             let ke = if lo { p } else { nz - 1 - p };
             let kh = if lo { p } else { nz - p };
@@ -1862,12 +1864,12 @@ impl Cpml {
                     }
                     let w = ramp_w(i, nx, npg, ramp) * ramp_w(j, ny, npg, ramp);
                     let hy_lo = if i > 0 { g.hy[g.hy_idx(i - 1, j, kh)] } else { 0.0 };
-                    let dhydx = (g.hy[g.hy_idx(i, j, kh)] - hy_lo) / dx;
+                    let dhydx = (g.hy[g.hy_idx(i, j, kh)] - hy_lo) * g.idxc[i];
                     let pi = f.psi_t_idx(p, i, j);
                     let psi0 = bu * f.psi_t[0][pi] + w * au * dhydx;
                     f.psi_t[0][pi] = psi0;
                     let hx_lo = if j > 0 { g.hx[g.hx_idx(i, j - 1, kh)] } else { 0.0 };
-                    let dhxdy = (g.hx[g.hx_idx(i, j, kh)] - hx_lo) / dy;
+                    let dhxdy = (g.hx[g.hx_idx(i, j, kh)] - hx_lo) * g.idyc[j];
                     let psi1 = bv * f.psi_t[1][pi] + w * av * dhxdy;
                     f.psi_t[1][pi] = psi1;
                     let ei = g.ez_idx(i, j, kh);
@@ -1882,7 +1884,7 @@ impl Cpml {
                     }
                     let w = ramp_w(i, nx + 1, npg, ramp) * ramp_w(j, ny, npg, ramp);
                     let hz_lo = if j > 0 { g.hz[g.hz_idx(i, j - 1, ke)] } else { 0.0 };
-                    let dhzdy = (g.hz[g.hz_idx(i, j, ke)] - hz_lo) / dy;
+                    let dhzdy = (g.hz[g.hz_idx(i, j, ke)] - hz_lo) * g.idyc[j];
                     let pi = f.psi_t_idx(p, i, j);
                     let psi2 = bv * f.psi_t[2][pi] + w * av * dhzdy;
                     f.psi_t[2][pi] = psi2;
@@ -1898,7 +1900,7 @@ impl Cpml {
                     }
                     let w = ramp_w(i, nx, npg, ramp) * ramp_w(j, ny + 1, npg, ramp);
                     let hz_lo = if i > 0 { g.hz[g.hz_idx(i - 1, j, ke)] } else { 0.0 };
-                    let dhzdx = (g.hz[g.hz_idx(i, j, ke)] - hz_lo) / dx;
+                    let dhzdx = (g.hz[g.hz_idx(i, j, ke)] - hz_lo) * g.idxc[i];
                     let pi = f.psi_t_idx(p, i, j);
                     let psi3 = bu * f.psi_t[3][pi] + w * au * dhzdx;
                     f.psi_t[3][pi] = psi3;
@@ -1916,7 +1918,7 @@ impl Cpml {
     fn correct_h_mpml_x(&mut self, fi: usize, lo: bool, npml: usize, npg: usize, ramp: usize, g: &mut YeeGrid, c: f32) {
         let f = &mut self.faces[fi];
         let (nx, ny, nz) = (g.nx, g.ny, g.nz);
-        let (dy, dz) = (g.dy, g.dz);
+        
         for p in 0..npml {
             let ie = if lo { p } else { nx - 1 - p };
             let ih = if lo { p } else { nx - p };
@@ -1931,13 +1933,13 @@ impl Cpml {
                     let w = ramp_w(j, ny + 1, npg, ramp) * ramp_w(k, nz + 1, npg, ramp);
                     let e_hi = if j + 1 < ny { g.ez[g.ez_idx(ie, j + 1, k)] } else { 0.0 };
                     let e_lo = if j < ny { g.ez[g.ez_idx(ie, j, k)] } else { 0.0 };
-                    let dezdy = (e_hi - e_lo) / dy;
+                    let dezdy = (e_hi - e_lo) * g.idyn[(j + 1).min(ny)];
                     let pi = f.psi_t_idx(p, j, k);
                     let psi4 = bu * f.psi_t[4][pi] + w * au * dezdy;
                     f.psi_t[4][pi] = psi4;
                     let e2_hi = if k + 1 < nz { g.ey[g.ey_idx(ie, j, k + 1)] } else { 0.0 };
                     let e2_lo = if k < nz { g.ey[g.ey_idx(ie, j, k)] } else { 0.0 };
-                    let deydz = (e2_hi - e2_lo) / dz;
+                    let deydz = (e2_hi - e2_lo) * g.idzn[(k + 1).min(nz)];
                     let psi5 = bv * f.psi_t[5][pi] + w * av * deydz;
                     f.psi_t[5][pi] = psi5;
                     let hi = g.hx_idx(ie, j, k);
@@ -1953,7 +1955,7 @@ impl Cpml {
                     let w = ramp_w(j, ny, npg, ramp) * ramp_w(k, nz + 1, npg, ramp);
                     let e_hi = if k + 1 < nz { g.ex[g.ex_idx(ih, j, k + 1)] } else { 0.0 };
                     let e_lo = g.ex[g.ex_idx(ih, j, k.min(nz - 1))];
-                    let dexdz = (e_hi - e_lo) / dz;
+                    let dexdz = (e_hi - e_lo) * g.idzn[(k + 1).min(nz)];
                     let pi = f.psi_t_idx(p, j, k);
                     let psi6 = bv * f.psi_t[6][pi] + w * av * dexdz;
                     f.psi_t[6][pi] = psi6;
@@ -1970,7 +1972,7 @@ impl Cpml {
                     let w = ramp_w(j, ny + 1, npg, ramp) * ramp_w(k, nz, npg, ramp);
                     let e_hi = if j + 1 < ny { g.ex[g.ex_idx(ih, j + 1, k)] } else { 0.0 };
                     let e_lo = g.ex[g.ex_idx(ih, j.min(ny - 1), k)];
-                    let dexdy = (e_hi - e_lo) / dy;
+                    let dexdy = (e_hi - e_lo) * g.idyn[(j + 1).min(ny)];
                     let pi = f.psi_t_idx(p, j, k);
                     let psi7 = bu * f.psi_t[7][pi] + w * au * dexdy;
                     f.psi_t[7][pi] = psi7;
@@ -1988,7 +1990,7 @@ impl Cpml {
     fn correct_h_mpml_y(&mut self, fi: usize, lo: bool, npml: usize, npg: usize, ramp: usize, g: &mut YeeGrid, c: f32) {
         let f = &mut self.faces[fi];
         let (nx, ny, nz) = (g.nx, g.ny, g.nz);
-        let (dx, dz) = (g.dx, g.dz);
+        
         for p in 0..npml {
             let je = if lo { p } else { ny - 1 - p };
             let jh = if lo { p } else { ny - p };
@@ -2003,13 +2005,13 @@ impl Cpml {
                     let w = ramp_w(i, nx + 1, npg, ramp) * ramp_w(k, nz + 1, npg, ramp);
                     let e_hi = if k + 1 < nz { g.ex[g.ex_idx(i, je, k + 1)] } else { 0.0 };
                     let e_lo = g.ex[g.ex_idx(i, je, k.min(nz - 1))];
-                    let dexdz = (e_hi - e_lo) / dz;
+                    let dexdz = (e_hi - e_lo) * g.idzn[(k + 1).min(nz)];
                     let pi = f.psi_t_idx(p, i, k);
                     let psi4 = bu * f.psi_t[4][pi] + w * au * dexdz;
                     f.psi_t[4][pi] = psi4;
                     let e2_hi = if i + 1 < nx { g.ez[g.ez_idx(i + 1, je, k)] } else { 0.0 };
                     let e2_lo = if i < nx { g.ez[g.ez_idx(i, je, k)] } else { 0.0 };
-                    let dezdx = (e2_hi - e2_lo) / dx;
+                    let dezdx = (e2_hi - e2_lo) * g.idxn[(i + 1).min(nx)];
                     let psi5 = bv * f.psi_t[5][pi] + w * av * dezdx;
                     f.psi_t[5][pi] = psi5;
                     let hi = g.hy_idx(i, je, k);
@@ -2025,7 +2027,7 @@ impl Cpml {
                     let w = ramp_w(i, nx + 1, npg, ramp) * ramp_w(k, nz, npg, ramp);
                     let e_hi = if i + 1 < nx { g.ey[g.ey_idx(i + 1, jh, k)] } else { 0.0 };
                     let e_lo = g.ey[g.ey_idx(i.min(nx - 1), jh, k)];
-                    let deydx = (e_hi - e_lo) / dx;
+                    let deydx = (e_hi - e_lo) * g.idxn[(i + 1).min(nx)];
                     let pi = f.psi_t_idx(p, i, k);
                     let psi6 = bv * f.psi_t[6][pi] + w * av * deydx;
                     f.psi_t[6][pi] = psi6;
@@ -2042,7 +2044,7 @@ impl Cpml {
                     let w = ramp_w(i, nx, npg, ramp) * ramp_w(k, nz + 1, npg, ramp);
                     let e_hi = if k + 1 < nz { g.ey[g.ey_idx(i, jh, k + 1)] } else { 0.0 };
                     let e_lo = if k < nz { g.ey[g.ey_idx(i, jh, k)] } else { 0.0 };
-                    let deydz = (e_hi - e_lo) / dz;
+                    let deydz = (e_hi - e_lo) * g.idzn[(k + 1).min(nz)];
                     let pi = f.psi_t_idx(p, i, k);
                     let psi7 = bu * f.psi_t[7][pi] + w * au * deydz;
                     f.psi_t[7][pi] = psi7;
@@ -2060,7 +2062,7 @@ impl Cpml {
     fn correct_h_mpml_z(&mut self, fi: usize, lo: bool, npml: usize, npg: usize, ramp: usize, g: &mut YeeGrid, c: f32) {
         let f = &mut self.faces[fi];
         let (nx, ny, nz) = (g.nx, g.ny, g.nz);
-        let (dx, dy) = (g.dx, g.dy);
+        
         for p in 0..npml {
             let ke = if lo { p } else { nz - 1 - p };
             let kh = if lo { p } else { nz - p };
@@ -2075,13 +2077,13 @@ impl Cpml {
                     let w = ramp_w(i, nx + 1, npg, ramp) * ramp_w(j, ny + 1, npg, ramp);
                     let e_hi = if i + 1 < nx { g.ey[g.ey_idx(i + 1, j, ke)] } else { 0.0 };
                     let e_lo = g.ey[g.ey_idx(i.min(nx - 1), j, ke)];
-                    let deydx = (e_hi - e_lo) / dx;
+                    let deydx = (e_hi - e_lo) * g.idxn[(i + 1).min(nx)];
                     let pi = f.psi_t_idx(p, i, j);
                     let psi4 = bu * f.psi_t[4][pi] + w * au * deydx;
                     f.psi_t[4][pi] = psi4;
                     let e2_hi = if j + 1 < ny { g.ex[g.ex_idx(i, j + 1, ke)] } else { 0.0 };
                     let e2_lo = g.ex[g.ex_idx(i, j.min(ny - 1), ke)];
-                    let dexdy = (e2_hi - e2_lo) / dy;
+                    let dexdy = (e2_hi - e2_lo) * g.idyn[(j + 1).min(ny)];
                     let psi5 = bv * f.psi_t[5][pi] + w * av * dexdy;
                     f.psi_t[5][pi] = psi5;
                     let hi = g.hz_idx(i, j, ke);
@@ -2097,7 +2099,7 @@ impl Cpml {
                     let w = ramp_w(i, nx, npg, ramp) * ramp_w(j, ny + 1, npg, ramp);
                     let e_hi = if j + 1 < ny { g.ez[g.ez_idx(i, j + 1, kh)] } else { 0.0 };
                     let e_lo = if j < ny { g.ez[g.ez_idx(i, j, kh)] } else { 0.0 };
-                    let dezdy = (e_hi - e_lo) / dy;
+                    let dezdy = (e_hi - e_lo) * g.idyn[(j + 1).min(ny)];
                     let pi = f.psi_t_idx(p, i, j);
                     let psi6 = bv * f.psi_t[6][pi] + w * av * dezdy;
                     f.psi_t[6][pi] = psi6;
@@ -2114,7 +2116,7 @@ impl Cpml {
                     let w = ramp_w(i, nx + 1, npg, ramp) * ramp_w(j, ny, npg, ramp);
                     let e_hi = if i + 1 < nx { g.ez[g.ez_idx(i + 1, j, kh)] } else { 0.0 };
                     let e_lo = if i < nx { g.ez[g.ez_idx(i, j, kh)] } else { 0.0 };
-                    let dezdx = (e_hi - e_lo) / dx;
+                    let dezdx = (e_hi - e_lo) * g.idxn[(i + 1).min(nx)];
                     let pi = f.psi_t_idx(p, i, j);
                     let psi7 = bu * f.psi_t[7][pi] + w * au * dezdx;
                     f.psi_t[7][pi] = psi7;
@@ -2141,7 +2143,7 @@ impl Cpml {
     /// Phase-2b E corrections: templates 0–5 of `build_summed`.
     fn correct_e_summed(&mut self, g: &mut YeeGrid, cb_x: &[f32], cb_y: &[f32], cb_z: &[f32]) {
         let (nx, ny, nz) = (g.nx, g.ny, g.nz);
-        let (dx, dy, dz) = (g.dx, g.dy, g.dz);
+        
         // T0: Ey via ∂Hz/∂x (clone of correct_e_x, Ey part).
         {
             let t = &mut self.summed[0];
@@ -2154,7 +2156,7 @@ impl Cpml {
                             continue;
                         }
                         let hz_lo = if ie > 0 { g.hz[g.hz_idx(ie - 1, j, k)] } else { 0.0 };
-                        let d = (g.hz[g.hz_idx(ie, j, k)] - hz_lo) / dx;
+                        let d = (g.hz[g.hz_idx(ie, j, k)] - hz_lo) * g.idxc[ie];
                         let psi = bv * t.psi[ei] + av * d;
                         t.psi[ei] = psi;
                         g.ey[ei] += cb_y[ei] * (-omk * d + psi);
@@ -2174,7 +2176,7 @@ impl Cpml {
                             continue;
                         }
                         let hy_lo = if ie > 0 { g.hy[g.hy_idx(ie - 1, j, k)] } else { 0.0 };
-                        let d = (g.hy[g.hy_idx(ie, j, k)] - hy_lo) / dx;
+                        let d = (g.hy[g.hy_idx(ie, j, k)] - hy_lo) * g.idxc[ie];
                         let psi = bv * t.psi[ei] + av * d;
                         t.psi[ei] = psi;
                         g.ez[ei] += cb_z[ei] * (omk * d - psi);
@@ -2194,7 +2196,7 @@ impl Cpml {
                             continue;
                         }
                         let hz_lo = if je > 0 { g.hz[g.hz_idx(i, je - 1, k)] } else { 0.0 };
-                        let d = (g.hz[g.hz_idx(i, je, k)] - hz_lo) / dy;
+                        let d = (g.hz[g.hz_idx(i, je, k)] - hz_lo) * g.idyc[je];
                         let psi = bv * t.psi[ei] + av * d;
                         t.psi[ei] = psi;
                         g.ex[ei] += cb_x[ei] * (-omk * d + psi);
@@ -2214,7 +2216,7 @@ impl Cpml {
                             continue;
                         }
                         let hx_lo = if je > 0 { g.hx[g.hx_idx(i, je - 1, k)] } else { 0.0 };
-                        let d = (g.hx[g.hx_idx(i, je, k)] - hx_lo) / dy;
+                        let d = (g.hx[g.hx_idx(i, je, k)] - hx_lo) * g.idyc[je];
                         let psi = bv * t.psi[ei] + av * d;
                         t.psi[ei] = psi;
                         g.ez[ei] += cb_z[ei] * (-omk * d + psi);
@@ -2234,7 +2236,7 @@ impl Cpml {
                             continue;
                         }
                         let hy_lo = if ke > 0 { g.hy[g.hy_idx(i, j, ke - 1)] } else { 0.0 };
-                        let d = (g.hy[g.hy_idx(i, j, ke)] - hy_lo) / dz;
+                        let d = (g.hy[g.hy_idx(i, j, ke)] - hy_lo) * g.idzc[ke];
                         let psi = bv * t.psi[ei] + av * d;
                         t.psi[ei] = psi;
                         g.ex[ei] += cb_x[ei] * (-omk * d + psi);
@@ -2254,7 +2256,7 @@ impl Cpml {
                             continue;
                         }
                         let hx_lo = if ke > 0 { g.hx[g.hx_idx(i, j, ke - 1)] } else { 0.0 };
-                        let d = (g.hx[g.hx_idx(i, j, ke)] - hx_lo) / dz;
+                        let d = (g.hx[g.hx_idx(i, j, ke)] - hx_lo) * g.idzc[ke];
                         let psi = bv * t.psi[ei] + av * d;
                         t.psi[ei] = psi;
                         g.ey[ei] += cb_y[ei] * (omk * d - psi);
@@ -2267,7 +2269,7 @@ impl Cpml {
     /// Phase-2b H corrections: templates 6–11 of `build_summed`.
     fn correct_h_summed(&mut self, g: &mut YeeGrid, c: f32) {
         let (nx, ny, nz) = (g.nx, g.ny, g.nz);
-        let (dx, dy, dz) = (g.dx, g.dy, g.dz);
+        
         // T6: Hy via ∂Ez/∂x (clone of correct_h_x, Hy part; case A).
         {
             let t = &mut self.summed[6];
@@ -2281,7 +2283,7 @@ impl Cpml {
                         }
                         let e_hi = if ih + 1 < nx { g.ez[g.ez_idx(ih + 1, j, k)] } else { 0.0 };
                         let e_lo = if ih < nx { g.ez[g.ez_idx(ih, j, k)] } else { 0.0 };
-                        let d = (e_hi - e_lo) / dx;
+                        let d = (e_hi - e_lo) * g.idxn[(ih + 1).min(nx)];
                         let psi = bv * t.psi[hi] + av * d;
                         t.psi[hi] = psi;
                         g.hy[hi] -= c * (-omk * d + psi);
@@ -2302,7 +2304,7 @@ impl Cpml {
                         }
                         let e_hi = if ih + 1 < nx { g.ey[g.ey_idx(ih + 1, j, k)] } else { 0.0 };
                         let e_lo = g.ey[g.ey_idx(ih.min(nx - 1), j, k)];
-                        let d = (e_hi - e_lo) / dx;
+                        let d = (e_hi - e_lo) * g.idxn[(ih + 1).min(nx)];
                         let psi = bv * t.psi[hi] + av * d;
                         t.psi[hi] = psi;
                         g.hz[hi] -= c * (omk * d - psi);
@@ -2323,7 +2325,7 @@ impl Cpml {
                         }
                         let e_hi = if jh + 1 < ny { g.ez[g.ez_idx(i, jh + 1, k)] } else { 0.0 };
                         let e_lo = if jh < ny { g.ez[g.ez_idx(i, jh, k)] } else { 0.0 };
-                        let d = (e_hi - e_lo) / dy;
+                        let d = (e_hi - e_lo) * g.idyn[(jh + 1).min(ny)];
                         let psi = bv * t.psi[hi] + av * d;
                         t.psi[hi] = psi;
                         g.hx[hi] -= c * (omk * d - psi);
@@ -2344,7 +2346,7 @@ impl Cpml {
                         }
                         let e_hi = if jh + 1 < ny { g.ex[g.ex_idx(i, jh + 1, k)] } else { 0.0 };
                         let e_lo = g.ex[g.ex_idx(i, jh.min(ny - 1), k)];
-                        let d = (e_hi - e_lo) / dy;
+                        let d = (e_hi - e_lo) * g.idyn[(jh + 1).min(ny)];
                         let psi = bv * t.psi[hi] + av * d;
                         t.psi[hi] = psi;
                         g.hz[hi] -= c * (-omk * d + psi);
@@ -2365,7 +2367,7 @@ impl Cpml {
                         }
                         let e_hi = if kh + 1 < nz { g.ey[g.ey_idx(i, j, kh + 1)] } else { 0.0 };
                         let e_lo = if kh < nz { g.ey[g.ey_idx(i, j, kh)] } else { 0.0 };
-                        let d = (e_hi - e_lo) / dz;
+                        let d = (e_hi - e_lo) * g.idzn[(kh + 1).min(nz)];
                         let psi = bv * t.psi[hi] + av * d;
                         t.psi[hi] = psi;
                         g.hx[hi] -= c * (-omk * d + psi);
@@ -2386,7 +2388,7 @@ impl Cpml {
                         }
                         let e_hi = if kh + 1 < nz { g.ex[g.ex_idx(i, j, kh + 1)] } else { 0.0 };
                         let e_lo = if kh < nz { g.ex[g.ex_idx(i, j, kh)] } else { 0.0 };
-                        let d = (e_hi - e_lo) / dz;
+                        let d = (e_hi - e_lo) * g.idzn[(kh + 1).min(nz)];
                         let psi = bv * t.psi[hi] + av * d;
                         t.psi[hi] = psi;
                         g.hy[hi] -= c * (omk * d - psi);

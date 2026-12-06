@@ -40,7 +40,10 @@ struct GpuParams {
     nx: u32,
     ny: u32,
     nz: u32,
-    _pad0: u32,
+    /// Hard-source probe (1 = pure-overwrite excitation, Rs=0, no
+    /// feedback; 0 = stock semi-implicit Norton deposit). Mirrors
+    /// `Fdtd::hard_source` (solver.rs). Was `_pad0`.
+    hard_src: u32,
     dx: f32,
     dy: f32,
     dz: f32,
@@ -52,7 +55,11 @@ struct GpuParams {
     rs: f32,
     src_ez_idx: u32,
     has_wire: u32,
-    _pad1: u32,
+    /// Lumped-port span in Ez cells (1 = single gap cell; >1 = the
+    /// openEMS-style distributed port, voltage = line integral over the
+    /// span, same impressed current in each cell). Mirrors
+    /// `Fdtd::port_span` (solver.rs); 0 is treated as 1 by the kernel.
+    port_span: u32,
     // Tight Ampère loop indices (no-wire fallback): hx_bot, hx_top, hy_lft, hy_rgt.
     tl_hx_bot: u32,
     tl_hx_top: u32,
@@ -86,10 +93,10 @@ const FACE_SLOT_BYTES: u64 = 256;
 
 const SHADER_H: &str = r#"
 struct Params {
-    nx: u32, ny: u32, nz: u32, _pad0: u32,
+    nx: u32, ny: u32, nz: u32, hard_src: u32,
     dx: f32, dy: f32, dz: f32, dt: f32,
     ch: f32, idx: f32, idy: f32, idz: f32,
-    rs: f32, src_ez_idx: u32, has_wire: u32, _pad1: u32,
+    rs: f32, src_ez_idx: u32, has_wire: u32, port_span: u32,
     tl_hx_bot: u32, tl_hx_top: u32, tl_hy_lft: u32, tl_hy_rgt: u32,
     wire_ez_base: u32, wire_ez_stride: u32, wire_nseg: u32, wire_nnodes: u32,
     wire_top_pec: u32, wire_dt_over_l: f32, wire_cap: f32, wire_deposit: f32,
@@ -102,6 +109,19 @@ struct Params {
 @group(0) @binding(5) var<storage, read_write> hx: array<f32>;
 @group(0) @binding(6) var<storage, read_write> hy: array<f32>;
 @group(0) @binding(7) var<storage, read_write> hz: array<f32>;
+// Graded z-mesh: inverse dual-cell size idzn[k] = 1/((dzc[k-1]+dzc[k])/2)
+// (length nz+1). H-update z-derivatives use idzn[k+1] (Convention A);
+// for a uniform mesh every entry is 1/dz, so the path is bit-identical.
+@group(0) @binding(31) var<storage, read> idzn: array<f32>;
+// Graded x/y-mesh: inverse cell sizes idxc[i] = 1/dxc[i] (length nx),
+// idyc[j] = 1/dyc[j] (length ny); inverse dual-cell sizes idxn[i]
+// (length nx+1), idyn[j] (length ny+1). H-update x/y-derivatives use
+// idxn[i+1]/idyn[j+1] (Convention A, mirroring solver::update_h);
+// uniform meshes have every entry equal to 1/dx / 1/dy.
+@group(0) @binding(33) var<storage, read> idxc: array<f32>;
+@group(0) @binding(34) var<storage, read> idxn: array<f32>;
+@group(0) @binding(36) var<storage, read> idyc: array<f32>;
+@group(0) @binding(37) var<storage, read> idyn: array<f32>;
 
 fn ex_idx(i: u32, j: u32, k: u32) -> u32 { return (k * p.ny + j) * (p.nx + 1u) + i; }
 fn ey_idx(i: u32, j: u32, k: u32) -> u32 { return (k * (p.ny + 1u) + j) * p.nx + i; }
@@ -120,7 +140,7 @@ fn update_hx(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ez_j = select(0.0, ez[ez_idx(i, j, k)], j < p.ny);
     let ez_jp = select(0.0, ez[ez_idx(i, j + 1u, k)], j + 1u < p.ny);
     let h = hx_idx(i, j, k);
-    hx[h] -= p.ch * ((ey_kp - ey_k) * p.idz - (ez_jp - ez_j) * p.idy);
+    hx[h] -= p.ch * ((ey_kp - ey_k) * idzn[min(k + 1u, p.nz)] - (ez_jp - ez_j) * idyn[min(j + 1u, p.ny)]);
 }
 
 // Hy: (nx+1) x ny x (nz+1).  Hy -= ch*((Ez(i+1)-Ez(i))/dx - (Ex(k+1)-Ex(k))/dz)
@@ -135,7 +155,7 @@ fn update_hy(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ex_k = select(0.0, ex[ex_idx(ie, j, k)], k < p.nz);
     let ex_kp = select(0.0, ex[ex_idx(ie, j, k + 1u)], k + 1u < p.nz);
     let h = hy_idx(i, j, k);
-    hy[h] -= p.ch * ((ez_ip - ez_i) * p.idx - (ex_kp - ex_k) * p.idz);
+    hy[h] -= p.ch * ((ez_ip - ez_i) * idxn[min(i + 1u, p.nx)] - (ex_kp - ex_k) * idzn[min(k + 1u, p.nz)]);
 }
 
 // Hz: (nx+1) x (ny+1) x nz.  Hz -= ch*((Ex(j+1)-Ex(j))/dy - (Ey(i+1)-Ey(i))/dx)
@@ -151,7 +171,7 @@ fn update_hz(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ey_i = ey[ey_idx(ie2, j, k)];
     let ey_ip = select(0.0, ey[ey_idx(i + 1u, j, k)], i + 1u < p.nx);
     let h = hz_idx(i, j, k);
-    hz[h] -= p.ch * ((ex_jp - ex_j) * p.idy - (ey_ip - ey_i) * p.idx);
+    hz[h] -= p.ch * ((ex_jp - ex_j) * idyn[min(j + 1u, p.ny)] - (ey_ip - ey_i) * idxn[min(i + 1u, p.nx)]);
 }
 "#;
 
@@ -161,10 +181,10 @@ fn update_hz(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 const SHADER_E: &str = r#"
 struct Params {
-    nx: u32, ny: u32, nz: u32, _pad0: u32,
+    nx: u32, ny: u32, nz: u32, hard_src: u32,
     dx: f32, dy: f32, dz: f32, dt: f32,
     ch: f32, idx: f32, idy: f32, idz: f32,
-    rs: f32, src_ez_idx: u32, has_wire: u32, _pad1: u32,
+    rs: f32, src_ez_idx: u32, has_wire: u32, port_span: u32,
     tl_hx_bot: u32, tl_hx_top: u32, tl_hy_lft: u32, tl_hy_rgt: u32,
     wire_ez_base: u32, wire_ez_stride: u32, wire_nseg: u32, wire_nnodes: u32,
     wire_top_pec: u32, wire_dt_over_l: f32, wire_cap: f32, wire_deposit: f32,
@@ -183,6 +203,15 @@ struct Params {
 @group(0) @binding(11) var<storage, read> cb_x: array<f32>;
 @group(0) @binding(12) var<storage, read> cb_y: array<f32>;
 @group(0) @binding(13) var<storage, read> cb_z: array<f32>;
+// Graded z-mesh: inverse cell size idzc[k] = 1/dzc[k] (length nz).
+// E-update z-derivatives use idzc[k] (Convention A); uniform meshes
+// have idzc[k] == 1/dz everywhere, so the path is bit-identical.
+@group(0) @binding(30) var<storage, read> idzc: array<f32>;
+// Graded x/y-mesh: E-update x/y-derivatives use idxc[i] / idyc[j]
+// (Convention A, mirroring solver::update_e); uniform meshes have
+// every entry equal to 1/dx / 1/dy.
+@group(0) @binding(33) var<storage, read> idxc: array<f32>;
+@group(0) @binding(36) var<storage, read> idyc: array<f32>;
 
 fn ex_idx(i: u32, j: u32, k: u32) -> u32 { return (k * p.ny + j) * (p.nx + 1u) + i; }
 fn ey_idx(i: u32, j: u32, k: u32) -> u32 { return (k * (p.ny + 1u) + j) * p.nx + i; }
@@ -202,7 +231,7 @@ fn update_ex(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hy_k = hy[hy_idx(i, j, k)];
     let hy_km = select(0.0, hy[hy_idx(i, j, k - 1u)], k > 0u);
     let e = ex_idx(i, j, k);
-    ex[e] = ca_x[e] * ex[e] + cb_x[e] * ((hy_k - hy_km) * p.idz - (hz_j - hz_jm) * p.idy);
+    ex[e] = ca_x[e] * ex[e] + cb_x[e] * ((hy_k - hy_km) * idzc[k] - (hz_j - hz_jm) * idyc[j]);
 }
 
 // Ey = Ca*Ey + Cb*((Hz(i)-Hz(i-1))/dx - (Hx(k)-Hx(k-1))/dz)
@@ -215,7 +244,7 @@ fn update_ey(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hz_i = hz[hz_idx(i, j, k)];
     let hz_im = select(0.0, hz[hz_idx(i - 1u, j, k)], i > 0u);
     let e = ey_idx(i, j, k);
-    ey[e] = ca_y[e] * ey[e] + cb_y[e] * ((hz_i - hz_im) * p.idx - (hx_k - hx_km) * p.idz);
+    ey[e] = ca_y[e] * ey[e] + cb_y[e] * ((hz_i - hz_im) * idxc[i] - (hx_k - hx_km) * idzc[k]);
 }
 
 // Ez = Ca*Ez + Cb*((Hx(j)-Hx(j-1))/dy - (Hy(i)-Hy(i-1))/dx)
@@ -228,7 +257,7 @@ fn update_ez(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hx_j = hx[hx_idx(i, j, k)];
     let hx_jm = select(0.0, hx[hx_idx(i, j - 1u, k)], j > 0u);
     let e = ez_idx(i, j, k);
-    ez[e] = ca_z[e] * ez[e] + cb_z[e] * ((hx_j - hx_jm) * p.idy - (hy_i - hy_im) * p.idx);
+    ez[e] = ca_z[e] * ez[e] + cb_z[e] * ((hx_j - hx_jm) * idyc[j] - (hy_i - hy_im) * idxc[i]);
 }
 "#;
 
@@ -240,10 +269,10 @@ fn update_ez(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 const SHADER_CPML: &str = r#"
 struct Params {
-    nx: u32, ny: u32, nz: u32, _pad0: u32,
+    nx: u32, ny: u32, nz: u32, hard_src: u32,
     dx: f32, dy: f32, dz: f32, dt: f32,
     ch: f32, idx: f32, idy: f32, idz: f32,
-    rs: f32, src_ez_idx: u32, has_wire: u32, _pad1: u32,
+    rs: f32, src_ez_idx: u32, has_wire: u32, port_span: u32,
     tl_hx_bot: u32, tl_hx_top: u32, tl_hy_lft: u32, tl_hy_rgt: u32,
     wire_ez_base: u32, wire_ez_stride: u32, wire_nseg: u32, wire_nnodes: u32,
     wire_top_pec: u32, wire_dt_over_l: f32, wire_cap: f32, wire_deposit: f32,
@@ -263,6 +292,19 @@ struct FaceU { d0: vec4u, d1: vec4u };
 @group(0) @binding(13) var<storage, read> cb_z: array<f32>;
 @group(0) @binding(17) var<storage, read> coeff: array<f32>;
 @group(0) @binding(18) var<storage, read_write> psi: array<f32>;
+// Graded z-mesh (bindings 30/31, group 3 on the bench page; the CPML
+// coefficients themselves already carry the local z-face delta from
+// the host snapshot — only the derivative divisors change here).
+@group(0) @binding(30) var<storage, read> idzc: array<f32>;
+@group(0) @binding(31) var<storage, read> idzn: array<f32>;
+// Graded x/y-mesh: E-face x/y-derivatives use idxc[ie]/idyc[je]
+// (cell size at the E-component's own index, mirroring
+// cpml::correct_e_x/y); H-face ones use idxn[ih+1]/idyn[jh+1]
+// (dual-cell size, mirroring cpml::correct_h_x/y).
+@group(0) @binding(33) var<storage, read> idxc: array<f32>;
+@group(0) @binding(34) var<storage, read> idxn: array<f32>;
+@group(0) @binding(36) var<storage, read> idyc: array<f32>;
+@group(0) @binding(37) var<storage, read> idyn: array<f32>;
 
 fn ex_idx(i: u32, j: u32, k: u32) -> u32 { return (k * p.ny + j) * (p.nx + 1u) + i; }
 fn ey_idx(i: u32, j: u32, k: u32) -> u32 { return (k * (p.ny + 1u) + j) * p.nx + i; }
@@ -298,14 +340,14 @@ fn cpml_e_x(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pi = (pc * n1() + j) * n2() + k;
     let b = be(pc); let a = ae(pc); let kv = ki(pc); let omk = 1.0 - kv;
     let hz_lo = select(0.0, hz[hz_idx(ie - 1u, j, k)], ie > 0u);
-    let dhzdx = (hz[hz_idx(ie, j, k)] - hz_lo) / p.dx;
+    let dhzdx = (hz[hz_idx(ie, j, k)] - hz_lo) * idxc[ie];
     let pa = psi_a(pi);
     let ps = b * psi[pa] + a * dhzdx;
     psi[pa] = ps;
     let ei = ey_idx(ie, j, k);
     ey[ei] += cb_y[ei] * (-omk * dhzdx + ps);
     let hy_lo = select(0.0, hy[hy_idx(ie - 1u, j, k)], ie > 0u);
-    let dhydx = (hy[hy_idx(ie, j, k)] - hy_lo) / p.dx;
+    let dhydx = (hy[hy_idx(ie, j, k)] - hy_lo) * idxc[ie];
     let pb = psi_b(pi);
     let ps2 = b * psi[pb] + a * dhydx;
     psi[pb] = ps2;
@@ -322,14 +364,14 @@ fn cpml_e_y(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pi = (pc * n1() + i) * n2() + k;
     let b = be(pc); let a = ae(pc); let kv = ki(pc); let omk = 1.0 - kv;
     let hz_lo = select(0.0, hz[hz_idx(i, je - 1u, k)], je > 0u);
-    let dhzdy = (hz[hz_idx(i, je, k)] - hz_lo) / p.dy;
+    let dhzdy = (hz[hz_idx(i, je, k)] - hz_lo) * idyc[je];
     let pa = psi_a(pi);
     let ps = b * psi[pa] + a * dhzdy;
     psi[pa] = ps;
     let ei = ex_idx(i, je, k);
     ex[ei] += cb_x[ei] * (omk * dhzdy - ps);
     let hx_lo = select(0.0, hx[hx_idx(i, je - 1u, k)], je > 0u);
-    let dhxdy = (hx[hx_idx(i, je, k)] - hx_lo) / p.dy;
+    let dhxdy = (hx[hx_idx(i, je, k)] - hx_lo) * idyc[je];
     let pb = psi_b(pi);
     let ps2 = b * psi[pb] + a * dhxdy;
     psi[pb] = ps2;
@@ -346,14 +388,14 @@ fn cpml_e_z(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pi = (pc * n1() + i) * n2() + j;
     let b = be(pc); let a = ae(pc); let kv = ki(pc); let omk = 1.0 - kv;
     let hy_lo = select(0.0, hy[hy_idx(i, j, ke - 1u)], ke > 0u);
-    let dhydz = (hy[hy_idx(i, j, ke)] - hy_lo) / p.dz;
+    let dhydz = (hy[hy_idx(i, j, ke)] - hy_lo) * idzc[ke];
     let pa = psi_a(pi);
     let ps = b * psi[pa] + a * dhydz;
     psi[pa] = ps;
     let ei = ex_idx(i, j, ke);
     ex[ei] += cb_x[ei] * (-omk * dhydz + ps);
     let hx_lo = select(0.0, hx[hx_idx(i, j, ke - 1u)], ke > 0u);
-    let dhxdz = (hx[hx_idx(i, j, ke)] - hx_lo) / p.dz;
+    let dhxdz = (hx[hx_idx(i, j, ke)] - hx_lo) * idzc[ke];
     let pb = psi_b(pi);
     let ps2 = b * psi[pb] + a * dhxdz;
     psi[pb] = ps2;
@@ -373,7 +415,7 @@ fn cpml_h_x(@builtin(global_invocation_id) gid: vec3<u32>) {
     let b = bh(pc); let a = ah(pc); let kv = ki(pc); let omk = 1.0 - kv;
     let e_hi = select(0.0, ez[ez_idx(ih + 1u, j, k)], ih + 1u < p.nx);
     let e_lo = select(0.0, ez[ez_idx(ih, j, k)], ih < p.nx);
-    let dezdx = (e_hi - e_lo) / p.dx;
+    let dezdx = (e_hi - e_lo) * idxn[min(ih + 1u, p.nx)];
     let pcc = psi_c(pi);
     let ps = b * psi[pcc] + a * dezdx;
     psi[pcc] = ps;
@@ -381,7 +423,7 @@ fn cpml_h_x(@builtin(global_invocation_id) gid: vec3<u32>) {
     hy[hi] -= p.ch * (-omk * dezdx + ps);
     let e2_hi = select(0.0, ey[ey_idx(ih + 1u, j, k)], ih + 1u < p.nx);
     let e2_lo = ey[ey_idx(min(ih, p.nx - 1u), j, k)];
-    let deydx = (e2_hi - e2_lo) / p.dx;
+    let deydx = (e2_hi - e2_lo) * idxn[min(ih + 1u, p.nx)];
     let pd = psi_d(pi);
     let ps2 = b * psi[pd] + a * deydx;
     psi[pd] = ps2;
@@ -399,7 +441,7 @@ fn cpml_h_y(@builtin(global_invocation_id) gid: vec3<u32>) {
     let b = bh(pc); let a = ah(pc); let kv = ki(pc); let omk = 1.0 - kv;
     let e_hi = select(0.0, ez[ez_idx(i, jh + 1u, k)], jh + 1u < p.ny);
     let e_lo = select(0.0, ez[ez_idx(i, jh, k)], jh < p.ny);
-    let dezdy = (e_hi - e_lo) / p.dy;
+    let dezdy = (e_hi - e_lo) * idyn[min(jh + 1u, p.ny)];
     let pcc = psi_c(pi);
     let ps = b * psi[pcc] + a * dezdy;
     psi[pcc] = ps;
@@ -407,7 +449,7 @@ fn cpml_h_y(@builtin(global_invocation_id) gid: vec3<u32>) {
     hx[hi] -= p.ch * (omk * dezdy - ps);
     let e2_hi = select(0.0, ex[ex_idx(i, jh + 1u, k)], jh + 1u < p.ny);
     let e2_lo = ex[ex_idx(i, min(jh, p.ny - 1u), k)];
-    let dexdy = (e2_hi - e2_lo) / p.dy;
+    let dexdy = (e2_hi - e2_lo) * idyn[min(jh + 1u, p.ny)];
     let pd = psi_d(pi);
     let ps2 = b * psi[pd] + a * dexdy;
     psi[pd] = ps2;
@@ -425,7 +467,7 @@ fn cpml_h_z(@builtin(global_invocation_id) gid: vec3<u32>) {
     let b = bh(pc); let a = ah(pc); let kv = ki(pc); let omk = 1.0 - kv;
     let e_hi = select(0.0, ey[ey_idx(i, j, kh + 1u)], kh + 1u < p.nz);
     let e_lo = select(0.0, ey[ey_idx(i, j, kh)], kh < p.nz);
-    let deydz = (e_hi - e_lo) / p.dz;
+    let deydz = (e_hi - e_lo) * idzn[min(kh + 1u, p.nz)];
     let pcc = psi_c(pi);
     let ps = b * psi[pcc] + a * deydz;
     psi[pcc] = ps;
@@ -433,7 +475,7 @@ fn cpml_h_z(@builtin(global_invocation_id) gid: vec3<u32>) {
     hx[hi] -= p.ch * (-omk * deydz + ps);
     let e2_hi = select(0.0, ex[ex_idx(i, j, kh + 1u)], kh + 1u < p.nz);
     let e2_lo = select(0.0, ex[ex_idx(i, j, kh)], kh < p.nz);
-    let dexdz = (e2_hi - e2_lo) / p.dz;
+    let dexdz = (e2_hi - e2_lo) * idzn[min(kh + 1u, p.nz)];
     let pd = psi_d(pi);
     let ps2 = b * psi[pd] + a * dexdz;
     psi[pd] = ps2;
@@ -454,10 +496,10 @@ fn cpml_h_z(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 const SHADER_DAMP: &str = r#"
 struct Params {
-    nx: u32, ny: u32, nz: u32, _pad0: u32,
+    nx: u32, ny: u32, nz: u32, hard_src: u32,
     dx: f32, dy: f32, dz: f32, dt: f32,
     ch: f32, idx: f32, idy: f32, idz: f32,
-    rs: f32, src_ez_idx: u32, has_wire: u32, _pad1: u32,
+    rs: f32, src_ez_idx: u32, has_wire: u32, port_span: u32,
     tl_hx_bot: u32, tl_hx_top: u32, tl_hy_lft: u32, tl_hy_rgt: u32,
     wire_ez_base: u32, wire_ez_stride: u32, wire_nseg: u32, wire_nnodes: u32,
     wire_top_pec: u32, wire_dt_over_l: f32, wire_cap: f32, wire_deposit: f32,
@@ -543,10 +585,10 @@ fn damp_hz(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 const SHADER_MISC: &str = r#"
 struct Params {
-    nx: u32, ny: u32, nz: u32, _pad0: u32,
+    nx: u32, ny: u32, nz: u32, hard_src: u32,
     dx: f32, dy: f32, dz: f32, dt: f32,
     ch: f32, idx: f32, idy: f32, idz: f32,
-    rs: f32, src_ez_idx: u32, has_wire: u32, _pad1: u32,
+    rs: f32, src_ez_idx: u32, has_wire: u32, port_span: u32,
     tl_hx_bot: u32, tl_hx_top: u32, tl_hy_lft: u32, tl_hy_rgt: u32,
     wire_ez_base: u32, wire_ez_stride: u32, wire_nseg: u32, wire_nnodes: u32,
     wire_top_pec: u32, wire_dt_over_l: f32, wire_cap: f32, wire_deposit: f32,
@@ -562,15 +604,52 @@ struct Params {
 @group(0) @binding(15) var<storage, read> pec_y: array<u32>;
 @group(0) @binding(16) var<storage, read> pec_z: array<u32>;
 @group(0) @binding(13) var<storage, read> cb_z: array<f32>;
+// Graded z-mesh: per-cell z sizes dzc[k] (length nz). The port voltage
+// and G use dzc[src_k+m] per span cell; the wire emf uses dzc[k] of
+// its segment cell. Uniform meshes have dzc[k] == p.dz everywhere.
+@group(0) @binding(29) var<storage, read> dzc: array<f32>;
+// Graded x/y-mesh: per-cell x/y sizes dxc[i] (length nx), dyc[j]
+// (length ny). The wire deposit and the lumped-port G/deposit use the
+// local area dxc[i]*dyc[j] at the feed/wire column (mirroring
+// ThinWire::deposit_current and ResistiveSource::apply_norton);
+// uniform meshes have dxc[i] == p.dx, dyc[j] == p.dy everywhere.
+@group(0) @binding(32) var<storage, read> dxc: array<f32>;
+@group(0) @binding(35) var<storage, read> dyc: array<f32>;
 // wire state: currents[0..nseg] ++ charges[0..nnodes]
 @group(0) @binding(19) var<storage, read_write> wire: array<f32>;
-// step state: [0]=step counter, [1]=t (f32 bits), [2..4] pad
+// step state: [0]=step counter, [1]=t (f32 bits), [2]=record mode
+// (0 = base 4-wide, 1 = port probe 16-wide, 2 = 2-D field map
+// 220-wide), [3] pad
 @group(0) @binding(20) var<storage, read_write> state: array<u32>;
-// probe record: interleaved (v, i, v_field) per step — v_field is the
-// gap-cell field voltage -Ez*dz at the wire's base cell, sampled after
+// probe record: interleaved (v, i_src, i_loop, v_field) per step —
+// i_loop is the Ampere-loop current around the impressed-source cell
+// (the delivered Norton current i_src is the primary extraction;
+// the loop is a second extraction recorded on the SAME run, so the
+// two can be compared directly — experiment 3, bench v6.31). The
+// loop anti-correlates with i_src (see solver.rs); the wire path
+// has no Ampere loop, so its i_loop is 0. v_field is the gap-cell
+// field voltage -Ez*dz at the wire's base cell, sampled after
 // deposit+PEC; it discriminates wire-model node voltage from the
 // physical terminal voltage in the recorded Zin.
 @group(0) @binding(21) var<storage, read_write> record: array<f32>;
+// Port-field probe indices (round 8, bench v6.42): 12 Hy flat indices —
+// 6 x-positions on the centreline (j = src j) x 2 k-levels straddling
+// the patch sheet (kPatch-1, kPatch+1). Read by source_step only when
+// state[2] == 1; always bound (12 zeros when the probe is off), so the
+// shared bind-group layout stays valid for probe and non-probe runs.
+@group(0) @binding(38) var<storage, read> probe_idx: array<u32>;
+// 2-D field-map indices (round 9, bench v6.44): flat Ez/Hy/Hx indices
+// for the 9x5 sample grid plus the 9 centreline ground points. Read by
+// source_step only when state[2] == 2; always bound (zeros when the map
+// is off), so the shared bind-group layout stays valid for map and
+// non-map runs. fmap_ez: 90 u32 — per point p (0..44, y-major),
+// [Ez(kPatch-1), Ez(kMid)]; fmap_hy: 108 u32 — per point p,
+// [Hy(kPatch-1), Hy(kPatch+1)], then per ground point g (0..8),
+// [Hy(kGround-1), Hy(kGround+1)] at offset 90; fmap_hx: 18 u32 — per
+// ground point g, [Hx(kGround-1), Hx(kGround+1)].
+@group(0) @binding(39) var<storage, read> fmap_ez: array<u32>;
+@group(0) @binding(40) var<storage, read> fmap_hy: array<u32>;
+@group(0) @binding(41) var<storage, read> fmap_hx: array<u32>;
 
 fn node_voltage(n: u32) -> f32 {
     if (p.wire_top_pec == 1u && n == p.wire_nnodes - 1u) { return 0.0; }
@@ -589,7 +668,7 @@ fn wire_update(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (p.has_wire == 0u) { return; }
     for (var s = 0u; s < p.wire_nseg; s++) {
         let ezi = p.wire_ez_base + s * p.wire_ez_stride;
-        let emf = ez[ezi] * p.dz;
+        let emf = ez[ezi] * dzc[ezi / (p.nx * p.ny)];
         let v_tail = node_voltage(s);
         let v_head = node_voltage(s + 1u);
         wire[s] += p.wire_dt_over_l * (emf + v_tail - v_head);
@@ -629,7 +708,11 @@ fn wire_deposit(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (p.has_wire == 0u) { return; }
     for (var s = 0u; s < p.wire_nseg; s++) {
         let ezi = p.wire_ez_base + s * p.wire_ez_stride;
-        ez[ezi] -= cb_z[ezi] / (p.dx * p.dy) * wire[s];
+        // Wire cells share (i0, j0); the local area is the wire's own
+        // stored dx*dy (geometry.rs passes g.dxc[i0], g.dyc[j0]).
+        let wi = ezi % p.nx;
+        let wj = (ezi / p.nx) % p.ny;
+        ez[ezi] -= cb_z[ezi] / (dxc[wi] * dyc[wj]) * wire[s];
     }
 }
 
@@ -662,9 +745,14 @@ fn pec_ez(@builtin(global_invocation_id) gid: vec3<u32>) {
 // segment's deposit every step and pumped the wire's top mode; see
 // ThinWire::update_current). The lumped-port path uses the Norton
 // impressed-current form (see ResistiveSource::apply_norton) and
-// records (V_term, i_src) — the delivered current, not the Ampere
-// loop (the loop around the impressed-source cell anti-correlates
-// with it; see solver.rs).
+// records (V_term, i_src) — the delivered current — as the primary
+// pair, PLUS the Ampere loop current around the impressed-source
+// cell as a second channel (experiment 3: the loop anti-correlates
+// with i_src; see solver.rs — the comparison is the point, so both
+// are recorded on the same run). With hard_src=1 the lumped-port path
+// instead overwrites Ez over the span with the uniform imposed field
+// −Vs/L_span and records (V_term, i_loop) — pure overwrite, no feedback
+// (see Fdtd::hard_source, solver.rs).
 @compute @workgroup_size(1)
 fn source_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     let step = state[0];
@@ -673,33 +761,121 @@ fn source_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x = (t - p.src_t0) / p.src_tau;
     let vs = -p.src_v0 * x * exp(-x * x);
     var i_wire: f32;
+    var i_loop: f32 = 0.0;
     var v_term: f32;
     var v_field: f32;
     if (p.has_wire == 1u) {
         i_wire = wire[0];
         v_term = wire[p.wire_nseg] / p.wire_cap;
-        v_field = -ez[p.wire_ez_base] * p.dz;
+        v_field = -ez[p.wire_ez_base] * dzc[p.wire_ez_base / (p.nx * p.ny)];
     } else {
-        i_wire = (hx[p.tl_hx_bot] - hx[p.tl_hx_top]) * p.dx
-               + (hy[p.tl_hy_rgt] - hy[p.tl_hy_lft]) * p.dy;
         let si = p.src_ez_idx;
-        let v_now = -ez[si] * p.dz;
-        // Semi-implicit deposit (see ResistiveSource::apply_norton):
-        // the deposit changes the cell voltage by i_src * G with
-        // G = cb_z * dz / (dx*dy); dividing by (rs + G) makes the
-        // feedback gain rs/(rs+G) < 1 at any CFL. The explicit form's
-        // gain G/rs is O(1) for the Snyder gap cell and rings it.
-        let g_dep = cb_z[si] * p.dz / (p.dx * p.dy);
+        // Feed-column local area (mirrors Feed::measure_i_tight and
+        // ResistiveSource::apply_norton): dxc[si]*dyc[sj].
+        let sii = si % p.nx;
+        let sjj = (si / p.nx) % p.ny;
+        let area_xy = dxc[sii] * dyc[sjj];
+        i_loop = (hx[p.tl_hx_bot] - hx[p.tl_hx_top]) * dxc[sii]
+               + (hy[p.tl_hy_rgt] - hy[p.tl_hy_lft]) * dyc[sjj];
+        let span = max(p.port_span, 1u);
+        let stride = p.nx * p.ny; // ez index stride per k
+        let sk = si / stride; // src k-plane (ez_idx = (k*ny+j)*nx+i)
+        if (p.hard_src == 1u) {
+            // Pure-overwrite hard source (mirrors Fdtd::step hard_source,
+            // solver.rs): uniform imposed E over the span, Rs=0, NO
+            // feedback — the loop current is only measured, never fed
+            // back. V_term uses the same top-cell-excluded terminal
+            // plane as the Norton path (span > 1 only); the recorded
+            // current is the tight Ampère-loop current.
+            var l_span = 0.0;
+            for (var m = 0u; m < span; m++) {
+                l_span += dzc[sk + m];
+            }
+            let e_hard = -vs / l_span;
+            for (var m = 0u; m < span; m++) {
+                ez[si + m * stride] = e_hard;
+            }
+            v_term = 0.0;
+            if (span > 1u) {
+                for (var m = 0u; m < span - 1u; m++) {
+                    v_term -= e_hard * dzc[sk + m];
+                }
+            } else {
+                v_term = -e_hard * dzc[sk];
+            }
+            i_wire = i_loop;
+            v_field = v_term;
+        } else {
+        // Port voltage = line integral of Ez over the span; the deposit's
+        // own impedance G = dz * sum(cb_z) / (dx*dy) (= dt / C_span).
+        // Mirrors Fdtd::step (solver.rs): the semi-implicit Norton solve
+        // i_src = (vs - v_port) / (rs + G) keeps the local loop gain
+        // rs/(rs+G) < 1 at any CFL.
+        var v_now = 0.0;
+        var g_dep = 0.0;
+        for (var m = 0u; m < span; m++) {
+            let idx = si + m * stride;
+            v_now -= ez[idx] * dzc[sk + m];
+            g_dep += cb_z[idx] * dzc[sk + m] / area_xy;
+        }
         let i_src = (vs - v_now) / (p.rs + g_dep);
-        let eps_src = p.dt / cb_z[si];
-        ez[si] -= p.dt * i_src / (eps_src * p.dx * p.dy);
-        v_term = -ez[si] * p.dz;
+        v_term = 0.0;
+        for (var m = 0u; m < span; m++) {
+            let idx = si + m * stride;
+            let eps_src = p.dt / cb_z[idx];
+            ez[idx] -= p.dt * i_src / (eps_src * area_xy);
+            v_term -= ez[idx] * dzc[sk + m];
+        }
+        if (span > 1u) {
+            // Distributed-port terminal plane (span > 1 only): the
+            // recorded voltage EXCLUDES the topmost port cell's drop —
+            // it carries the port's whole self-reactance, so the top
+            // cell becomes part of the feed structure, not of the
+            // source's terminals (see solver.rs).
+            let idx_top = si + (span - 1u) * stride;
+            v_term += ez[idx_top] * dzc[sk + span - 1u];
+        }
         i_wire = i_src; // record the delivered current (see header)
         v_field = v_term;
+        }
     }
-    record[3u * step] = v_term;
-    record[3u * step + 1u] = i_wire;
-    record[3u * step + 2u] = v_field;
+    // Record stride: 4 base; 16 with the port probe (state[2]==1, 4
+    // base channels + 12 Hy probe values); 220 with the 2-D field map
+    // (state[2]==2, 4 base + 180 map channels — 45 points x
+    // Ez_patch/Hy_lo/Hy_hi/Ez_mid — + 36 ground channels — 9 centreline
+    // points x Hx_lo/Hx_hi/Hy_lo/Hy_hi). The stride is selected per step
+    // from state[2], so the off path writes exactly as before.
+    var stride = 4u;
+    if (state[2] == 1u) { stride = 16u; } else if (state[2] == 2u) { stride = 220u; }
+    record[stride * step] = v_term;
+    record[stride * step + 1u] = i_wire;
+    record[stride * step + 2u] = i_loop;
+    record[stride * step + 3u] = v_field;
+    if (state[2] == 1u) {
+        // Port-field probe (round 8): 12 Hy samples per step, channels
+        // 4..15 of the 16-wide record. Reads only — cannot feed back.
+        for (var q = 0u; q < 12u; q++) {
+            record[stride * step + 4u + q] = hy[probe_idx[q]];
+        }
+    } else if (state[2] == 2u) {
+        // 2-D field map (round 9): 180 map channels per step, channels
+        // 4..183 — per point p, [Ez(kPatch-1), Hy(kPatch-1),
+        // Hy(kPatch+1), Ez(kMid)] — then 36 ground channels, 184..219 —
+        // per centreline point g, [Hx(kGround-1), Hx(kGround+1),
+        // Hy(kGround-1), Hy(kGround+1)]. Reads only — cannot feed back.
+        for (var pp = 0u; pp < 45u; pp++) {
+            record[stride * step + 4u + 4u * pp] = ez[fmap_ez[2u * pp]];
+            record[stride * step + 5u + 4u * pp] = hy[fmap_hy[2u * pp]];
+            record[stride * step + 6u + 4u * pp] = hy[fmap_hy[2u * pp + 1u]];
+            record[stride * step + 7u + 4u * pp] = ez[fmap_ez[2u * pp + 1u]];
+        }
+        for (var gg = 0u; gg < 9u; gg++) {
+            record[stride * step + 184u + 4u * gg] = hx[fmap_hx[2u * gg]];
+            record[stride * step + 185u + 4u * gg] = hx[fmap_hx[2u * gg + 1u]];
+            record[stride * step + 186u + 4u * gg] = hy[fmap_hy[90u + 2u * gg]];
+            record[stride * step + 187u + 4u * gg] = hy[fmap_hy[90u + 2u * gg + 1u]];
+        }
+    }
     state[0] = step + 1u;
     state[1] = bitcast<u32>(t);
 }
@@ -1004,19 +1180,26 @@ impl GpuFdtd {
             nx: nx as u32,
             ny: ny as u32,
             nz: nz as u32,
-            _pad0: 0,
-            dx: g.dx,
-            dy: g.dy,
-            dz: g.dz,
+            hard_src: sim.hard_source as u32,
+            // Vestigial scalars (no WGSL kernel reads p.dx/p.dy/p.idx/
+            // p.idy any more — the graded arrays dxc/dyc/idxc/idyc carry
+            // them); set to the first cell's size so a uniform mesh is
+            // exactly the old values.
+            dx: g.dxc[0],
+            dy: g.dyc[0],
+            // p.dz/p.idz are vestigial (no WGSL kernel reads them after
+            // the graded-mesh change — derivatives use the dzc/idzc/idzn
+            // buffers); dzc[0] keeps the uniform value identical to g.dz.
+            dz: g.dzc[0],
             dt,
             ch: dt / mu0,
-            idx: 1.0 / g.dx,
-            idy: 1.0 / g.dy,
-            idz: 1.0 / g.dz,
+            idx: 1.0 / g.dxc[0],
+            idy: 1.0 / g.dyc[0],
+            idz: 1.0 / g.dzc[0],
             rs: sim.rsource.rs,
             src_ez_idx: g.ez_idx(feed.src_i, feed.src_j, feed.src_k) as u32,
             has_wire: 0,
-            _pad1: 0,
+            port_span: sim.port_span.max(1) as u32,
             // Tight-loop faces of the source Ez cell (update_e pairing):
             // Hx(sj−1)/Hx(sj), Hy(si−1)/Hy(si). Feeds are interior
             // (si, sj ≥ 1) in every fixture; the CPU loop guards edges.
@@ -1048,7 +1231,7 @@ impl GpuFdtd {
             params.wire_top_pec = tw.top_pec as u32;
             params.wire_dt_over_l = dt / tw.seg_inductance;
             params.wire_cap = tw.node_capacitance;
-            params.wire_deposit = dt / (EPS0 * g.dx * g.dy);
+            params.wire_deposit = dt / (EPS0 * g.dxc[0] * g.dyc[0]);
             wire_init = tw
                 .currents
                 .iter()
@@ -1146,6 +1329,52 @@ impl GpuFdtd {
             contents: bytemuck::cast_slice(&pec32(&sim.mat.pec_z)),
             usage: ro,
         });
+        // Graded z-mesh buffers (bindings 29/30/31). Small (nz+1 ≤ ~500
+        // words); created unconditionally so every pipeline layout that
+        // references them stays valid for uniform and graded meshes.
+        let dzc_buf = matb("dzc", &g.dzc);
+        let idzc_buf = matb("idzc", &g.idzc);
+        let idzn_buf = matb("idzn", &g.idzn);
+        // Graded x/y-mesh buffers (bindings 32/33/34 = dxc/idxc/idxn,
+        // 35/36/37 = dyc/idyc/idyn). Small (nx+1 / ny+1 ≤ ~300 words);
+        // created unconditionally for the same reason.
+        let dxc_buf = matb("dxc", &g.dxc);
+        let idxc_buf = matb("idxc", &g.idxc);
+        let idxn_buf = matb("idxn", &g.idxn);
+        let dyc_buf = matb("dyc", &g.dyc);
+        let idyc_buf = matb("idyc", &g.idyc);
+        let idyn_buf = matb("idyn", &g.idyn);
+        // Port-field probe indices (binding 38, round 8): 12 u32 zeros
+        // here — the native runner never enables the probe (state[2]
+        // stays 0, record stays 4-wide), but the buffer must exist so
+        // the shared bind-group layout stays valid now that SHADER_MISC
+        // declares the binding. The bench page writes real indices.
+        let probe_idx_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("probe_idx"),
+            contents: bytemuck::cast_slice(&[0u32; 12]),
+            usage: ro,
+        });
+        // 2-D field-map indices (bindings 39/40/41, round 9): 90/108/18
+        // u32 zeros here — the native runner never enables the map
+        // (state[2] stays 0, record stays 4-wide), but the buffers must
+        // exist so the shared bind-group layout stays valid now that
+        // SHADER_MISC declares the bindings. The bench page writes
+        // real indices.
+        let fmap_ez_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fmap_ez"),
+            contents: bytemuck::cast_slice(&[0u32; 90]),
+            usage: ro,
+        });
+        let fmap_hy_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fmap_hy"),
+            contents: bytemuck::cast_slice(&[0u32; 108]),
+            usage: ro,
+        });
+        let fmap_hx_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fmap_hx"),
+            contents: bytemuck::cast_slice(&[0u32; 18]),
+            usage: ro,
+        });
         // Tangential damping factors (binding 28); a 1-word dummy
         // keeps the shared bind group valid when R = 0 (no damp
         // pipelines are created then, so it is never read).
@@ -1213,7 +1442,7 @@ impl GpuFdtd {
         });
         let record_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("record"),
-            contents: bytemuck::cast_slice(&vec![0.0f32; 3 * total_steps.max(1)]),
+            contents: bytemuck::cast_slice(&vec![0.0f32; 4 * total_steps.max(1)]),
             usage: rw,
         });
         let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1271,6 +1500,19 @@ impl GpuFdtd {
                 entry(20, stor(false)),
                 entry(21, stor(false)),
                 entry(28, stor(true)),
+                entry(29, stor(true)),
+                entry(30, stor(true)),
+                entry(31, stor(true)),
+                entry(32, stor(true)),
+                entry(33, stor(true)),
+                entry(34, stor(true)),
+                entry(35, stor(true)),
+                entry(36, stor(true)),
+                entry(37, stor(true)),
+                entry(38, stor(true)),
+                entry(39, stor(true)),
+                entry(40, stor(true)),
+                entry(41, stor(true)),
             ],
         });
         let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1309,6 +1551,19 @@ impl GpuFdtd {
                 bentry(20, &state_buf),
                 bentry(21, &record_buf),
                 bentry(28, &damp_fac_buf),
+                bentry(29, &dzc_buf),
+                bentry(30, &idzc_buf),
+                bentry(31, &idzn_buf),
+                bentry(32, &dxc_buf),
+                bentry(33, &idxc_buf),
+                bentry(34, &idxn_buf),
+                bentry(35, &dyc_buf),
+                bentry(36, &idyc_buf),
+                bentry(37, &idyn_buf),
+                bentry(38, &probe_idx_buf),
+                bentry(39, &fmap_ez_buf),
+                bentry(40, &fmap_hy_buf),
+                bentry(41, &fmap_hx_buf),
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1572,18 +1827,23 @@ impl GpuFdtd {
         out
     }
 
-    /// (V, I, V_field) time series for the steps run so far.
-    pub async fn download_probe(&self) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-        let raw = self.download_f32(&self.record_buf, 3 * self.step.max(1)).await;
+    /// (V, I, I_loop, V_field) time series for the steps run so far.
+    /// I_loop is the Ampere-loop current around the impressed-source
+    /// cell (experiment 3); it is 0 on the wire path. The primary
+    /// (V, I) pair is the delivered Norton current, unchanged.
+    pub async fn download_probe(&self) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        let raw = self.download_f32(&self.record_buf, 4 * self.step.max(1)).await;
         let mut v = Vec::with_capacity(self.step);
         let mut i = Vec::with_capacity(self.step);
+        let mut i_loop = Vec::with_capacity(self.step);
         let mut v_field = Vec::with_capacity(self.step);
         for s in 0..self.step {
-            v.push(raw[3 * s]);
-            i.push(raw[3 * s + 1]);
-            v_field.push(raw[3 * s + 2]);
+            v.push(raw[4 * s]);
+            i.push(raw[4 * s + 1]);
+            i_loop.push(raw[4 * s + 2]);
+            v_field.push(raw[4 * s + 3]);
         }
-        (v, i, v_field)
+        (v, i, i_loop, v_field)
     }
 
     /// (currents, charges) of the thin wire, if present.

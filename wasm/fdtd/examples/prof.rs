@@ -1,12 +1,11 @@
-use fdtd::grid::YeeGrid;
 use fdtd::material::Materials;
 use fdtd::cpml::Cpml;
-use fdtd::geometry::{build_snyder, DX, DY, DZ, NX, NY, NZ};
+use fdtd::geometry::{build_snyder, snyder_grid, NX, NY, NZ};
 use fdtd::solver::{update_h, update_e, apply_pec};
 use std::time::Instant;
 
 fn main() {
-    let mut g = YeeGrid::new(NX, NY, NZ, DX, DY, DZ);
+    let mut g = snyder_grid();
     let dt = g.courant_dt(0.99);
     let mut mat = Materials::vacuum(NX, NY, NZ, dt);
     let _feed = build_snyder(&g, &mut mat, dt);

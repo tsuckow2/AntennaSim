@@ -24,8 +24,7 @@
 //! Usage: `cargo run --release --example snyder_diag -- [t_end_ns]`
 
 use fdtd::cpml::Cpml;
-use fdtd::geometry::{build_snyder_wire, DX, DY, DZ, NX, NY, NZ};
-use fdtd::grid::YeeGrid;
+use fdtd::geometry::{build_snyder_wire, snyder_grid, DZ, NX, NY, NZ};
 use fdtd::material::Materials;
 use fdtd::solver::Fdtd;
 use fdtd::source::{cdiv, DftProbe, GaussianSource, ResistiveSource};
@@ -37,7 +36,7 @@ fn main() {
         .unwrap_or(2.0);
     let t_end = t_end_ns * 1e-9;
 
-    let grid = YeeGrid::new(NX, NY, NZ, DX, DY, DZ);
+    let grid = snyder_grid();
     let cfl: f32 = std::env::var("SNYDER_CFL")
         .ok()
         .and_then(|s| s.parse().ok())

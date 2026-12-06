@@ -3,14 +3,13 @@
 //! Validates the full feed chain: via–patch overlap, tight-loop current,
 //! resistive source, and V/I extraction. Expects Re(Zin) > 0 and a
 //! reactance magnitude far below the old hard-source −j1100 Ω.
-use fdtd::geometry::build_snyder;
-use fdtd::grid::YeeGrid;
+use fdtd::geometry::{build_snyder, snyder_grid};
 use fdtd::material::Materials;
 use fdtd::solver::{apply_pec, update_e, update_h};
 use fdtd::source::{cdiv, DftProbe, GaussianSource, ResistiveSource};
 
 fn main() {
-    let mut grid = YeeGrid::new(232, 232, 61, 0.5e-3, 0.5e-3, 0.525e-3);
+    let mut grid = snyder_grid();
     let dt = grid.courant_dt(0.99);
     let mut mat = Materials::vacuum(232, 232, 61, dt);
     let (feed, _thin_wire) = build_snyder(&grid, &mut mat, dt);

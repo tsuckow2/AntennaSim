@@ -78,9 +78,10 @@ fn main() {
         cpml.correct_h(&mut grid, dt);
 
         // Wire steps (bottom and top arms).
-        // 1. Update currents from E^n (does not modify grid).
-        let i_bot = wire_bot.update_current(&grid, dt);
-        let _i_top = wire_top.update_current(&grid, dt);
+        // 1. Update currents from E^n (in Ampère mode this also adds
+        // the wire current's H-field to the loop components).
+        let i_bot = wire_bot.update_current(&mut grid, dt);
+        let _i_top = wire_top.update_current(&mut grid, dt);
         // Terminal current: bottom arm current at the gap.
         // (update_current returns (I_bottom, V_base) since the
         // base-node source fix.)
@@ -92,7 +93,9 @@ fn main() {
         let cb = mat.cb_z.clone();
         cpml.correct_e(&mut grid, &mat.cb_x, &mat.cb_y, &cb);
 
-        // 2. Deposit wire currents into E^{n+1}.
+        // 2. Couple wire currents into E^{n+1} (E-deposit mode) or
+        // impose the wire cells' Ez from the node voltages
+        // (Ampère mode).
         wire_bot.deposit_current(&mut grid, &mat);
         wire_top.deposit_current(&mut grid, &mat);
 

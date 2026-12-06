@@ -118,7 +118,12 @@ impl Ntff {
     pub fn new(g: &YeeGrid, bx: NtffBox, origin: (f64, f64, f64), freqs: Vec<f64>, dt: f32) -> Self {
         assert!(bx.i0 >= 1 && bx.j0 >= 1 && bx.k0 >= 1, "box must be interior");
         assert!(bx.i1 < g.nx && bx.j1 < g.ny && bx.k1 < g.nz, "box must be interior");
-        let (dx, dy, dz) = (g.dx as f64, g.dy as f64, g.dz as f64);
+        // Positions come from the grid itself (xb/yb/zb, cell centres —
+        // absolute for the Snyder mesh, relative for an origin-0 grid;
+        // `origin` is an additional offset, pass (0,0,0) for an absolute
+        // grid). Face areas use the LOCAL cell sizes (graded mesh):
+        // dxc[i]·dyc[j] on z faces, dyc[j]·dzc[k] on x faces,
+        // dxc[i]·dzc[k] on y faces.
         let (ox, oy, oz) = origin;
         let mut samples: Vec<Sample> = Vec::new();
         let push = |samples: &mut Vec<Sample>,
@@ -148,9 +153,9 @@ impl Ntff {
             for j in bx.j0..bx.j1 {
                 for i in bx.i0..bx.i1 {
                     let pos = [
-                        ox + (i as f64 + 0.5) * dx,
-                        oy + (j as f64 + 0.5) * dy,
-                        oz + kplane as f64 * dz,
+                        ox + g.xe(i) as f64,
+                        oy + g.ye(j) as f64,
+                        oz + g.zb[kplane] as f64,
                     ];
                     let e_a = avg4([
                         g.ex_idx(i, j, kplane - 1),
@@ -169,7 +174,7 @@ impl Ntff {
                     push(
                         &mut samples,
                         pos,
-                        dx * dy,
+                        g.dxc[i] as f64 * g.dyc[j] as f64,
                         [0.0, 0.0, ns],
                         [1.0, 0.0, 0.0],
                         [0.0, 1.0, 0.0],
@@ -186,9 +191,9 @@ impl Ntff {
             for k in bx.k0..bx.k1 {
                 for j in bx.j0..bx.j1 {
                     let pos = [
-                        ox + iplane as f64 * dx,
-                        oy + (j as f64 + 0.5) * dy,
-                        oz + (k as f64 + 0.5) * dz,
+                        ox + g.xb_at(iplane) as f64,
+                        oy + g.ye(j) as f64,
+                        oz + g.ze(k) as f64,
                     ];
                     let e_a = avg4([
                         g.ey_idx(iplane - 1, j, k),
@@ -207,7 +212,7 @@ impl Ntff {
                     push(
                         &mut samples,
                         pos,
-                        dy * dz,
+                        g.dyc[j] as f64 * g.dzc[k] as f64,
                         [ns, 0.0, 0.0],
                         [0.0, 1.0, 0.0],
                         [0.0, 0.0, 1.0],
@@ -224,9 +229,9 @@ impl Ntff {
             for k in bx.k0..bx.k1 {
                 for i in bx.i0..bx.i1 {
                     let pos = [
-                        ox + (i as f64 + 0.5) * dx,
-                        oy + jplane as f64 * dy,
-                        oz + (k as f64 + 0.5) * dz,
+                        ox + g.xe(i) as f64,
+                        oy + g.yb_at(jplane) as f64,
+                        oz + g.ze(k) as f64,
                     ];
                     let e_a = avg4([
                         g.ez_idx(i, jplane - 1, k),
@@ -245,7 +250,7 @@ impl Ntff {
                     push(
                         &mut samples,
                         pos,
-                        dx * dz,
+                        g.dxc[i] as f64 * g.dzc[k] as f64,
                         [0.0, ns, 0.0],
                         [0.0, 0.0, 1.0],
                         [1.0, 0.0, 0.0],

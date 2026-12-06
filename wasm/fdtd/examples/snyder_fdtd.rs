@@ -4,8 +4,7 @@
 //! Prints a table of frequency, Zin, |S11| dB at 2.0–3.0 GHz.
 
 use fdtd::cpml::Cpml;
-use fdtd::geometry::{build_snyder_wire, DX, DY, DZ, NX, NY, NZ, X0, Y0, Z0};
-use fdtd::grid::YeeGrid;
+use fdtd::geometry::{build_snyder_wire, snyder_grid, DX, DY, DZ, NX, NY, NZ, X0, Y0, Z0};
 use fdtd::material::Materials;
 use fdtd::solver::Fdtd;
 use fdtd::source::{cdiv, DftProbe, GaussianSource, ResistiveSource};
@@ -17,7 +16,7 @@ fn main() {
         .unwrap_or(17.0);
     let t_end = t_end_ns * 1e-9;
 
-    let grid = YeeGrid::new(NX, NY, NZ, DX, DY, DZ);
+    let grid = snyder_grid();
     // Sanity: the origin constants must match the grid we built.
     assert!((X0 - -58.0e-3).abs() < 1e-12);
     assert!((Y0 - -58.0e-3).abs() < 1e-12);

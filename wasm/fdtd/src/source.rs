@@ -76,21 +76,23 @@ pub struct Feed {
 
 impl Feed {
     /// Measure I at the current H-step (call right after the H update).
+    /// Each H sample is weighted by its own cell size along the loop
+    /// (Hx(i) spans dxc[i], Hy(j) spans dyc[j]).
     pub fn measure_i(&self, g: &YeeGrid) -> f32 {
         let k = self.k_loop;
         let mut sum_hx_lo = 0.0f32;
         let mut sum_hx_hi = 0.0f32;
         for i in self.hx_i0..self.hx_i1 {
-            sum_hx_lo += g.hx[g.hx_idx(i, self.hx_j_lo, k)];
-            sum_hx_hi += g.hx[g.hx_idx(i, self.hx_j_hi, k)];
+            sum_hx_lo += g.hx[g.hx_idx(i, self.hx_j_lo, k)] * g.dxc[i];
+            sum_hx_hi += g.hx[g.hx_idx(i, self.hx_j_hi, k)] * g.dxc[i];
         }
         let mut sum_hy_lo = 0.0f32;
         let mut sum_hy_hi = 0.0f32;
         for j in self.hy_j0..self.hy_j1 {
-            sum_hy_lo += g.hy[g.hy_idx(self.hy_i_lo, j, k)];
-            sum_hy_hi += g.hy[g.hy_idx(self.hy_i_hi, j, k)];
+            sum_hy_lo += g.hy[g.hy_idx(self.hy_i_lo, j, k)] * g.dyc[j];
+            sum_hy_hi += g.hy[g.hy_idx(self.hy_i_hi, j, k)] * g.dyc[j];
         }
-        (sum_hx_lo - sum_hx_hi) * g.dx + (sum_hy_hi - sum_hy_lo) * g.dy
+        (sum_hx_lo - sum_hx_hi) + (sum_hy_hi - sum_hy_lo)
     }
 
     /// Tight 1-cell Ampère loop around the source Ez cell
@@ -110,7 +112,7 @@ impl Feed {
         let hx_top = g.hx[g.hx_idx(si, sj, sk)];
         let hy_lft = if si > 0 { g.hy[g.hy_idx(si - 1, sj, sk)] } else { 0.0 };
         let hy_rgt = g.hy[g.hy_idx(si, sj, sk)];
-        (hx_bot - hx_top) * g.dx + (hy_rgt - hy_lft) * g.dy
+        (hx_bot - hx_top) * g.dxc[si] + (hy_rgt - hy_lft) * g.dyc[sj]
     }
 }
 
@@ -247,7 +249,9 @@ impl ResistiveSource {
     /// H-step just before. Returns `(V_terminal, I_up)` for the V/I probe.
     pub fn apply(&self, g: &mut YeeGrid, feed: &Feed, vs: f32, i_up: f32) -> (f32, f32) {
         let si = g.ez_idx(feed.src_i, feed.src_j, feed.src_k);
-        let dz = g.dz;
+        // The gap cell's dz: the Ez sample at plane src_k spans cell
+        // src_k (the solver's port-span convention).
+        let dz = g.dzc[feed.src_k];
         g.ez[si] = -vs / dz + i_up * self.rs / dz;
         let v_term = -g.ez[si] * dz;
         (v_term, i_up)
@@ -278,12 +282,14 @@ impl ResistiveSource {
     /// V_terminal after the deposit.
     pub fn apply_norton(&self, g: &mut YeeGrid, feed: &Feed, vs: f32, dt: f32, cb_src: f32) -> f32 {
         let si = g.ez_idx(feed.src_i, feed.src_j, feed.src_k);
-        let dz = g.dz;
+        // The gap cell's dz: the Ez sample at plane src_k spans cell
+        // src_k (the solver's port-span convention).
+        let dz = g.dzc[feed.src_k];
         let v_now = -g.ez[si] * dz;
-        let g_dep = cb_src * dz / (g.dx * g.dy);
+        let g_dep = cb_src * dz / (g.dxc[feed.src_i] * g.dyc[feed.src_j]);
         let i_src = (vs - v_now) / (self.rs + g_dep);
         let eps = dt / cb_src;
-        g.ez[si] -= dt * i_src / (eps * g.dx * g.dy);
+        g.ez[si] -= dt * i_src / (eps * g.dxc[feed.src_i] * g.dyc[feed.src_j]);
         -g.ez[si] * dz
     }
 }

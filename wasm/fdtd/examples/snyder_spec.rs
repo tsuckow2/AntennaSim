@@ -7,8 +7,7 @@
 //! Usage: `cargo run --release --example snyder_spec -- [t_ns]`
 
 use fdtd::cpml::Cpml;
-use fdtd::geometry::{build_snyder_wire, DX, DY, DZ, NX, NY, NZ};
-use fdtd::grid::YeeGrid;
+use fdtd::geometry::{build_snyder_wire, snyder_grid, NX, NY, NZ};
 use fdtd::material::Materials;
 use fdtd::solver::Fdtd;
 use fdtd::source::{DftProbe, GaussianSource, ResistiveSource};
@@ -18,7 +17,7 @@ fn main() {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(3.0);
-    let grid = YeeGrid::new(NX, NY, NZ, DX, DY, DZ);
+    let grid = snyder_grid();
     let dt = grid.courant_dt(0.1);
     let mut mat = Materials::vacuum(NX, NY, NZ, dt);
     let (feed, _tw) = build_snyder_wire(&grid, &mut mat, dt);

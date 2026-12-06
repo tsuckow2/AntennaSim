@@ -13,13 +13,12 @@
 use fdtd::cpml::Cpml;
 use fdtd::geometry::*;
 use fdtd::gpu::GpuFdtd;
-use fdtd::grid::YeeGrid;
 use fdtd::material::Materials;
 use fdtd::solver::Fdtd;
 use fdtd::source::{cdiv, DftProbe, GaussianSource, ResistiveSource};
 
 fn build_cpu() -> (Fdtd, f32, Vec<f64>) {
-    let grid = YeeGrid::new(NX, NY, NZ, DX, DY, DZ);
+    let grid = snyder_grid();
     let cfl: f32 = std::env::var("GPU_CFL")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -120,7 +119,7 @@ fn main() {
             diff_stats("wire_I", &tw.currents, &cur);
             diff_stats("wire_q", &tw.charges, &chg);
         }
-        let (gv, gi, _gf) = pollster::block_on(gpu.download_probe());
+        let (gv, gi, _gl, _gf) = pollster::block_on(gpu.download_probe());
         println!("gpu probe: steps={}", gv.len());
         // Series-level localization: first index where GPU and CPU V/I
         // series diverge materially, with surrounding values.
@@ -184,7 +183,7 @@ fn main() {
         // "V tracks vs" check no longer applies.) Exit code 3 lets a
         // wrapper retry with a fresh process.
         gpu.run(256);
-        let (gv, gi, _gf) = pollster::block_on(gpu.download_probe());
+        let (gv, gi, _gl, _gf) = pollster::block_on(gpu.download_probe());
         let (mut gate_cpu, _, _) = build_cpu();
         gate_cpu.run(256);
         let (cv, ci) = gate_cpu.probe.series();
@@ -213,7 +212,7 @@ fn main() {
             // V series never contains a long run of exact zeros, and is
             // always finite. The iGPU flake kills the source outright,
             // which shows up here immediately. Exit 4 = restart the run.
-            let (pv, pi, _pf) = pollster::block_on(gpu.download_probe());
+            let (pv, pi, _pl, _pf) = pollster::block_on(gpu.download_probe());
             let nonfinite = pv.iter().chain(pi.iter()).any(|x| !x.is_finite());
             let t_now = done as f64 * dt as f64;
             let zero_bad = t_now < 2e-9 && {
@@ -239,7 +238,7 @@ fn main() {
             "wall: {el:.1}s  ({:.1} Mcell/s incl. CPML+wire+source)",
             cells * n_steps as f64 / el / 1e6
         );
-        let (v, i, v_field) = pollster::block_on(gpu.download_probe());
+        let (v, i, _i_loop, v_field) = pollster::block_on(gpu.download_probe());
         if let Ok(path) = std::env::var("GPU_DUMP_SERIES") {
             let mut out = String::new();
             for s in 0..v.len() {

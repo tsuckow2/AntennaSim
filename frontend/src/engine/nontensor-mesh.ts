@@ -1506,7 +1506,7 @@ export function buildNonTensorFEMMesh(
         for (let s = 0; s < 3; s += 1) {
           const [u, v] = footPairs[s]!;
           const [uB, vB, uT, vT] = sideVerts[s]!;
-          const d = globalDiag(u, v);
+          const d = globalDiag(opts?.prismOrder ?? "index", u, v);
           const diag = diagKey(d[0] * 2, d[1] * 2 + 1);
           const [t1, t2] = quadTris(u, v, uB, vB, uT, vT, diag);
           emit([t1[0], t1[1], t1[2], cent]);

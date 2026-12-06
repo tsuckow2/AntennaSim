@@ -1074,8 +1074,6 @@ export function buildFEMMesh(ir: ModelIR, meshSizeM: number, port?: FEMPortTermi
       }
     }
   }
-  const vertexCoord = (index: number): Vec3 => [vertices[index * 3]!, vertices[index * 3 + 1]!, vertices[index * 3 + 2]!];
-
   // Cells: each brick belongs to exactly one region (innermost box wins; the
   // airbox catches the rest). Boxes never overlap, so this is unambiguous.
   const cellRegion: number[] = [];

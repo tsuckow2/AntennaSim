@@ -120,7 +120,7 @@ export const REFERENCE_ANTENNAS: ReferenceAntenna[] = [
       "HFSS reference: 2.437 GHz, 50 Ω match, 54 MHz bandwidth. Fabricated board: 2.4406 GHz; its S11 depth is NOT a valid target (probe-hole drilling error).",
       "Measured bandwidth is 62–63 MHz in §1 but 72 MHz in the summary table — preserved, not resolved.",
       "No literature S11 depth is published; the S11 row is judged by the patch-class bar (−12 dB) alone.",
-      "Campaign FEM (partial pass): 2365.5 MHz (−2.93%), Rin ~34.7 Ω, S11 ~−14.8 dB, bandwidth ~50.2 MHz. Campaign FDTD: resonance ≈ 2.020 GHz — fails on frequency.",
+      "Campaign FEM (Task 2 pass): 2406.53 MHz (−1.25%), Rin 40.28 Ω, S11min −23.56 dB, bandwidth 51.32 MHz. Campaign FDTD (production keep-out N=24): 2395.5 MHz (−1.70%), Rin 38.45 Ω, S11min −21.21 dB, bandwidth ~50 MHz.",
       "Air-side-z 1.25 refinement is RAM-blocked (~10.4 GB estimated vs ~10.27 GB on Anvil).",
     ],
     sweepBand: { startMhz: 2250, stopMhz: 2550 },

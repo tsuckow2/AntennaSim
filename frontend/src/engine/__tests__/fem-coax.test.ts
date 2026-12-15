@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ModelIR } from "../../dsl/model-ir";
 import { buildFEMMesh, type FEMMeshArtifact } from "../mesh";
 import { buildEdgeSystem, solveFEMPoint, type ExcludeBox } from "../fem-solver";
-import { findPortFaces, type CoaxPortSpec } from "../fem-coax";
+import { findPortFaces, netDiscretePaccFromParts, type CoaxPortSpec } from "../fem-coax";
 
 /**
  * Coax wave-port parity tests for the TypeScript reference solver
@@ -135,6 +135,19 @@ function shortMesh(): FEMMeshArtifact {
 }
 
 describe("FEM coax wave port (TypeScript mirror)", () => {
+  it("net discrete Pacc: round-310 Snyder partition restates gain +0.1967 dB", () => {
+    // P_rhs 39.953956 - P_port 20.264115 = 19.689841 W net, vs deep
+    // V/I 20.602111 W (overstates by 0.912269 W, 4.43%).
+    const net = netDiscretePaccFromParts(39.953956, 20.264115);
+    expect(Math.abs(net - 19.689841)).toBeLessThan(1e-9);
+    expect(Math.abs(20.602111 - net - 0.912269)).toBeLessThan(2e-6); // 6-dp printed inputs
+    const restateDb = 10 * Math.log10(20.602111 / net);
+    expect(Math.abs(restateDb - 0.1967)).toBeLessThan(1e-3);
+    // Corrected balance vs box Prad 9.016053, P_loss 10.836420: +0.826%.
+    const balance = (9.016053 - (net - 10.83642)) / net;
+    expect(Math.abs(balance - 0.00826)).toBeLessThan(1e-4);
+  });
+
   it("exclusion boxes make the port planes true boundaries and the faces findable", () => {
     const mesh = matchedMesh();
     const boxes = [EXCLUDE_BELOW, EXCLUDE_ABOVE];
@@ -163,9 +176,16 @@ describe("FEM coax wave port (TypeScript mirror)", () => {
       portNegative: [0, 0, -COAX_L],
       coaxPort: MATCHED_SPEC,
       excludeBoxes: [EXCLUDE_BELOW, EXCLUDE_ABOVE],
+      farField: { thetaStepDeg: 5, phiStepDeg: 5 },
     });
     expect(result.status).toBe("ok");
     expect(result.converged).toBe(true);
+    // Far-field requested to exercise the net-discrete normalisation
+    // path (round 311): on this fixture the top port absorbs ~all the
+    // incident power (net ~2e-8 W from two ~45 W identity terms), so
+    // the cancellation guard falls back and Prad ~ 0 makes the
+    // best-effort far-field null. Zin/status must stay valid.
+    expect(result.farField).toBeNull();
     // AMS parity: the native solver converges this fixture in 42 iterations.
     expect(result.iterationCount ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(100);
     const z = result.impedanceOhms;

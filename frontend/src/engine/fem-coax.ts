@@ -334,6 +334,77 @@ export function buildCoaxRhs(
   return { re, im };
 }
 
+/** Net discrete accepted power and its identity parts (watts). */
+export interface NetDiscretePacc {
+  /** Net accepted power `pRhs - pPort` (the far-field normalisation). */
+  paccNet: number;
+  /** `Im(x^H b) / (2 omega mu0)`: power injected by the incident-wave RHS. */
+  pRhs: number;
+  /** `Im(x^H T_port x) / (2 omega mu0)`: power absorbed at the port plane. */
+  pPort: number;
+}
+
+/** Net accepted power from its two identity parts: `pRhs - pPort`. */
+export function netDiscretePaccFromParts(pRhs: number, pPort: number): number {
+  return pRhs - pPort;
+}
+
+/**
+ * Net discrete accepted power on the coax path — mirror of
+ * `net_discrete_accepted_power` in `wasm/hcurl/src/coax.rs` (round 311,
+ * item 19). From the weak form, `Im(x^H b)/(2 omega mu0) = P_loss +
+ * P_ABC + P_port` exactly for the discrete system, so the net power
+ * delivered to the structure is `Im(x^H b)/(2 omega mu0) - P_port`,
+ * evaluated from the RHS/port side so the loss/radiation partition
+ * stays an independent balance check. Neither `0.5 * Re(Zin)` (wrong
+ * by |I|^2 on the coax path) nor deep-plane `0.5 * Re(V conj(I))`
+ * (overstates by 4.43% on the Snyder td002 dump, round 310) measures
+ * it. `rhs` must be the exact RHS the solve used and `x` its solution.
+ */
+export function netDiscreteAcceptedPower(
+  mesh: FEMMeshArtifact,
+  sys: EdgeSystem,
+  cp: CoaxPortSpec,
+  faces: readonly PortFace[],
+  xRe: Float64Array,
+  xIm: Float64Array,
+  rhsRe: Float64Array,
+  rhsIm: Float64Array,
+  frequencyHz: number,
+): NetDiscretePacc {
+  if (xRe.length !== rhsRe.length || xIm.length !== rhsIm.length) {
+    throw new Error(
+      `net discrete pacc: solution/rhs length mismatch (${xRe.length} vs ${rhsRe.length})`,
+    );
+  }
+  if (!Number.isFinite(frequencyHz) || frequencyHz <= 0) {
+    throw new Error("net discrete pacc: frequency must be positive finite");
+  }
+  if (!faces.some((f) => !f.top)) {
+    throw new Error("net discrete pacc: no drive port faces found at z_port");
+  }
+  const omega = 2 * Math.PI * frequencyHz;
+  const scale = 1 / (2 * omega * MU0);
+  // Port triplets are T_ij = j * im_ij, so
+  // Im(conj(x_i) * T_ij * x_j) = im_ij * (xRe_i*xRe_j + xIm_i*xIm_j).
+  const { rows, cols, im } = assemblePortTriplets(mesh, sys, cp, faces, frequencyHz);
+  let portIm = 0;
+  for (let k = 0; k < rows.length; k += 1) {
+    const i = rows[k] ?? 0;
+    const j = cols[k] ?? 0;
+    portIm +=
+      (im[k] ?? 0) * ((xRe[i] ?? 0) * (xRe[j] ?? 0) + (xIm[i] ?? 0) * (xIm[j] ?? 0));
+  }
+  const pPort = portIm * scale;
+  // Im(conj(x) * b) summed: xRe*bIm - xIm*bRe per DOF.
+  let rhsImSum = 0;
+  for (let i = 0; i < xRe.length; i += 1) {
+    rhsImSum += (xRe[i] ?? 0) * (rhsIm[i] ?? 0) - (xIm[i] ?? 0) * (rhsRe[i] ?? 0);
+  }
+  const pRhs = rhsImSum * scale;
+  return { paccNet: netDiscretePaccFromParts(pRhs, pPort), pRhs, pPort };
+}
+
 /* ------------------------------------------------------------------ */
 /* V/I extraction at the reference plane                                 */
 /* ------------------------------------------------------------------ */

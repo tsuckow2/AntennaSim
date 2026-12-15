@@ -121,15 +121,14 @@ fn surface_currents(
 
 /// Compute the far-field pattern from a solved H(curl) field.
 ///
-/// `accepted_power_w` is the accepted power at the feed,
-/// `P_acc = ½·Re(V·conj(I))` from the extracted port (V, I). For the
-/// legacy lumped port the impressed current is exactly 1 A, so this
-/// reduces to `½·Re(Zin)`; on the coax path the (V, I) are taken from a
-/// plane deep in the coax, NOT the reference plane — the z_ref plane
-/// sits in the feed discontinuity's evanescent near field and its
-/// ½·Re(V·I*) mis-measures the TEM power flow (see `coax.rs`
-/// [`crate::coax::deep_coax_accepted_power`]). Zin itself is still
-/// measured at z_ref; only the far-field normalisation moves deep.
+/// `accepted_power_w` is the accepted power at the feed. For the
+/// legacy lumped port the impressed current is exactly 1 A, so this is
+/// `½·Re(Zin)`; on the coax path it is the net discrete power
+/// `Im(xᴴb)/(2ωμ0) − P_port` (see
+/// [`crate::coax::net_discrete_accepted_power`]) — neither z_ref nor
+/// deep-plane `½·Re(V·conj(I))` measures it correctly (round 310:
+/// deep V/I overstates by 4.43% on Snyder td002). Zin itself is still
+/// measured at z_ref; only the far-field normalisation is net-discrete.
 /// Errors when there are no absorbing facets or the radiated power is
 /// non-positive.
 #[allow(clippy::too_many_arguments)]

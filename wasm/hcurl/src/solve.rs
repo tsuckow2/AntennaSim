@@ -150,16 +150,18 @@ pub fn solve_point(request: &PointRequest, budget: &Budget) -> Result<PointRespo
     // Legacy path: the impressed current is exactly 1 A, so Zin = V and
     // the accepted power is ½·Re(Zin).
     // Coax path: Zin = V/I at the reference plane from the total fields,
-    // but the accepted power is ½·Re(V·conj(I)) from a plane DEEP in the
-    // coax — NOT at z_ref. The z_ref plane (−0.25 mm) sits in the
-    // evanescent near field of the feed discontinuity, so ½·Re(V·I*)
-    // there mis-measures the TEM power flow (it rises 17–109% from z_ref
-    // to depth on a lossless coax); the deep planes (−4.5/−5.5 mm)
-    // agree to ~1% and the power balance closes against them to <0.3%.
-    // Zin itself stays at z_ref (see the rotation-consistency check in
-    // coax.rs: Zin(z_ref) does not rotate back from the deep plane —
-    // it is biased by the same near field — but the impedance verdicts
-    // rest on cross-solver agreement, so z_ref is kept).
+    // but the accepted power is the NET DISCRETE power
+    // Im(xᴴb)/(2ωμ0) − P_port (see coax::net_discrete_accepted_power).
+    // History: ½·Re(V·I*) at z_ref mis-measures the TEM flow (z_ref sits
+    // in the feed discontinuity's evanescent near field; the value rises
+    // 17–109% to depth), and the deep-plane V/I replacement still
+    // overstates accepted power by 4.43% on the Snyder td002 dump
+    // (round 310: deep 20.602111 W vs net discrete 19.689841 W, exact
+    // section flux corroborating the latter; corrected balance passes
+    // at +0.826% box / +0.459% ABC). The deep extraction stays as the
+    // plane-agreement guard and as fallback if the net value is ever
+    // non-positive/non-finite. Zin itself stays at z_ref (see the
+    // rotation-consistency check in coax.rs).
     let (zin, pacc) = if let Some(cp) = &coax {
         let (v, i) = crate::coax::coax_vi(&mesh, &sys, cp, &kry.x, frequency_hz)?;
         let deep = crate::coax::deep_coax_accepted_power(&mesh, &sys, cp, &kry.x, frequency_hz)?;
@@ -174,7 +176,48 @@ pub fn solve_point(request: &PointRequest, budget: &Budget) -> Result<PointRespo
                 deep.pacc_check
             );
         }
-        (v / i, deep.pacc_deep)
+        let net = crate::coax::net_discrete_accepted_power(
+            &mesh,
+            &sys,
+            cp,
+            &kry.x,
+            &rhs,
+            frequency_hz,
+            budget,
+        );
+        // Guard against catastrophic cancellation: when the structure
+        // accepts almost nothing (matched/short calibration fixtures,
+        // net ~1e-8 W from two ~45 W terms), the difference is Krylov-
+        // residual noise; deep V/I is the stabler fallback there. Real
+        // antennas accept an O(1) fraction of p_rhs (Snyder: 0.49).
+        let pacc = match net {
+            Ok(n)
+                if n.pacc_net.is_finite()
+                    && n.pacc_net > 1e-6 * n.p_rhs.abs().max(n.p_port.abs()) =>
+            {
+                #[cfg(not(target_arch = "wasm32"))]
+                eprintln!(
+                    "coax pacc: net-discrete {:.6e} W (rhs {:.6e} - port {:.6e}); deep V/I {:.6e} W ({:+.2}% vs net)",
+                    n.pacc_net,
+                    n.p_rhs,
+                    n.p_port,
+                    deep.pacc_deep,
+                    100.0 * (deep.pacc_deep - n.pacc_net) / n.pacc_net
+                );
+                n.pacc_net
+            }
+            other => {
+                let _ = &other;
+                #[cfg(not(target_arch = "wasm32"))]
+                eprintln!(
+                    "coax pacc: net-discrete unavailable ({:?}); falling back to deep V/I {:.6e} W",
+                    other.map(|n| n.pacc_net),
+                    deep.pacc_deep
+                );
+                deep.pacc_deep
+            }
+        };
+        (v / i, pacc)
     } else {
         let (positive, negative) = terminals_from_facets(&mesh)?;
         let feed = select_gap_feed(&mesh, &sys, positive, negative)?;

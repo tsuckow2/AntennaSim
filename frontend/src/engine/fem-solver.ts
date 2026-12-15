@@ -55,6 +55,7 @@ import {
   buildCoaxRhs,
   coaxImpedance,
   findPortFaces,
+  netDiscreteAcceptedPower,
   type CoaxPortSpec,
 } from "./fem-coax";
 
@@ -2252,6 +2253,41 @@ export function solveFEMPoint(input: FEMSolverInput): FEMSolverResult {
         iterationCount: kry.iterations,
       };
     }
+    // Far-field normalisation: legacy gap feed impresses exactly 1 A, so
+    // accepted power is 0.5 * Re(Zin). On the coax path that is wrong by
+    // |I|^2 (and deep-plane V/I overstates by 4.43% on Snyder td002,
+    // round 310); use the net discrete power Im(x^H b)/(2 omega mu0) -
+    // P_port, mirroring the native solver (round 311, item 19). Fall
+    // back to 0.5 * zRe only if the net value is unavailable.
+    let acceptedPowerW = 0.5 * zRe;
+    if (coaxPort !== undefined) {
+      try {
+        const net = netDiscreteAcceptedPower(
+          input.mesh,
+          system,
+          coaxPort,
+          portFaces ?? [],
+          kry.xRe,
+          kry.xIm,
+          rhs.re,
+          rhs.im,
+          input.frequencyHz,
+        );
+        // Guard against catastrophic cancellation: when the structure
+        // accepts almost nothing (matched/short calibration fixtures,
+        // net ~1e-8 W from two ~45 W terms), the difference is Krylov-
+        // residual noise; keep the fallback there. Real antennas accept
+        // an O(1) fraction of pRhs (Snyder: 0.49).
+        if (
+          Number.isFinite(net.paccNet) &&
+          net.paccNet > 1e-6 * Math.max(Math.abs(net.pRhs), Math.abs(net.pPort))
+        ) {
+          acceptedPowerW = net.paccNet;
+        }
+      } catch {
+        // Keep the 0.5 * zRe fallback; far-field stays best-effort.
+      }
+    }
     // Far-field is best-effort: impedance/S11 stay valid when it is skipped.
     let farField: FEMFarFieldResult | null = null;
     if (input.farField !== undefined && zRe > 0) {
@@ -2262,7 +2298,7 @@ export function solveFEMPoint(input: FEMSolverInput): FEMSolverResult {
           kry.xRe,
           kry.xIm,
           input.frequencyHz,
-          0.5 * zRe,
+          acceptedPowerW,
           input.farField,
         );
       } catch {

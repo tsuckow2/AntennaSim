@@ -451,8 +451,18 @@ pub fn accepted_power(v: Complex64, i: Complex64) -> f64 {
 /// exactly the −5.5 / −4.5 mm planes, which agree to ≤1% on all three
 /// legs. `rel_agreement` is the guard: if the two planes disagree, the
 /// TEM flow has not converged and the deep value is not trustworthy.
+///
+/// Round 310 (item 19) showed the deep V/I value itself overstates the
+/// accepted power by 4.43% on the Snyder td002 dump (20.602111 W vs the
+/// net discrete 19.689841 W; exact coax-section flux corroborates the
+/// latter): line-integral V/I in this square coax does not satisfy
+/// `P = ½·Re(V·conj(I))` at the 4% level even where Zin is stable and
+/// the two deep planes agree. The far-field normalisation therefore
+/// uses [`net_discrete_accepted_power`]; this deep extraction remains
+/// as the agreement guard, a diagnostic, and the fallback if the net
+/// value is ever non-positive/non-finite.
 pub struct DeepCoaxPacc {
-    /// Accepted power at the deep plane (the far-field Pacc).
+    /// Accepted power at the deep plane (diagnostic / fallback only).
     pub pacc_deep: f64,
     /// Accepted power at the check plane (agreement guard).
     pub pacc_check: f64,
@@ -500,6 +510,96 @@ pub fn deep_coax_accepted_power(
         z_check,
         zin_deep: v_deep / i_deep,
         zin_check: v_check / i_check,
+    })
+}
+
+/// Net discrete accepted power on the coax path — the far-field
+/// normalisation (round 311, item 19 close-out).
+///
+/// From the weak form, the exact discrete power identity is
+/// `Im(xᴴb)/(2ωμ0) = P_loss + P_ABC + P_port`, where `b` is the
+/// incident-wave RHS and `P_port = Im(xᴴT_port x)/(2ωμ0)` is the power
+/// absorbed by the port's Silver–Müller term `T_port = j·k_d·B`
+/// (the reflected wave leaving through the port plane). The net power
+/// delivered to the structure is therefore
+/// `P_acc,net = Im(xᴴb)/(2ωμ0) − P_port = P_loss + P_ABC`,
+/// evaluated here from the RHS/port side so the loss/radiation
+/// partition stays an independent balance check rather than a
+/// definition. Round 310 verified the identity to −4.4e-8 W on the
+/// Snyder td002 dump (P_rhs 39.953956 = P_loss 10.836420 + P_ABC
+/// 8.853422 + P_port 20.264115; net 19.689841 W, corrected balance
+/// +0.826% box / +0.459% ABC against the ≤1% bar) and the dipole
+/// control to 0.044%. Unlike deep-plane V/I it needs no line-integral
+/// power-orthogonality assumption in the square coax.
+pub struct NetDiscretePacc {
+    /// Net accepted power `p_rhs − p_port` (the far-field Pacc).
+    pub pacc_net: f64,
+    /// `Im(xᴴb)/(2ωμ0)`: total power injected by the incident-wave RHS.
+    pub p_rhs: f64,
+    /// `Im(xᴴT_port x)/(2ωμ0)`: power absorbed at the port plane
+    /// (reflected wave).
+    pub p_port: f64,
+}
+
+/// Net accepted power from its two identity parts: `p_rhs − p_port`.
+pub fn net_discrete_pacc_from_parts(p_rhs: f64, p_port: f64) -> f64 {
+    p_rhs - p_port
+}
+
+/// `Im(Σ conj(x_i)·T_ij·x_j) / (2ωμ0)` for sparse triplets `T`
+/// (the `j·k·B` absorbing-term form; only the imaginary part of the
+/// quadratic form carries power).
+fn quad_power_w(triplets: &[(usize, usize, Complex64)], x: &[Complex64], omega: f64) -> f64 {
+    let mut acc = Complex64::new(0.0, 0.0);
+    for &(i, j, v) in triplets {
+        acc += x[i].conj() * v * x[j];
+    }
+    acc.im / (2.0 * omega * MU0)
+}
+
+/// Net discrete accepted power (see [`NetDiscretePacc`]). `rhs` must be
+/// the exact RHS vector the solve used (`build_coax_rhs` output) and
+/// `x` its solution; the identity is only as exact as the Krylov
+/// residual.
+pub fn net_discrete_accepted_power(
+    mesh: &Mesh,
+    sys: &EdgeSystem,
+    cp: &CoaxPortRequest,
+    x: &[Complex64],
+    rhs: &[Complex64],
+    frequency_hz: f64,
+    budget: &Budget,
+) -> Result<NetDiscretePacc> {
+    if x.len() != rhs.len() {
+        return Err(Error::Mesh(format!(
+            "net discrete pacc: solution/rhs length mismatch ({} vs {})",
+            x.len(),
+            rhs.len()
+        )));
+    }
+    if !frequency_hz.is_finite() || frequency_hz <= 0.0 {
+        return Err(Error::Mesh(
+            "net discrete pacc: frequency must be positive finite".to_string(),
+        ));
+    }
+    let faces = find_port_faces(mesh, sys, cp);
+    if !faces.iter().any(|f| !f.top) {
+        return Err(Error::Mesh(
+            "net discrete pacc: no drive port faces found at z_port".to_string(),
+        ));
+    }
+    let omega = 2.0 * PI * frequency_hz;
+    let triplets = assemble_port_triplets(mesh, sys, cp, &faces, frequency_hz, budget)?;
+    let p_port = quad_power_w(&triplets, x, omega);
+    let mut acc = Complex64::new(0.0, 0.0);
+    for i in 0..x.len() {
+        acc += x[i].conj() * rhs[i];
+    }
+    let p_rhs = acc.im / (2.0 * omega * MU0);
+    Ok(NetDiscretePacc {
+        pacc_net: net_discrete_pacc_from_parts(p_rhs, p_port),
+        p_rhs,
+        p_port,
     })
 }
 
@@ -647,6 +747,43 @@ mod tests {
         let z = rotate_impedance(Complex64::new(41.2182, -2.0442), 44.88, 71.829, 1e-3);
         assert!((z.re - 41.5220).abs() < 1e-3, "z={z}");
         assert!((z.im - (-2.5379)).abs() < 1e-3, "z={z}");
+    }
+
+    #[test]
+    fn net_discrete_pacc_r310_snyder_numbers() {
+        // Round 310 partition on the Snyder td002 2390 dump:
+        // P_rhs 39.953956, P_port 20.264115 -> net 19.689841 W,
+        // vs deep V/I 20.602111 W (overstates by 0.912269 W, 4.43%).
+        let net = net_discrete_pacc_from_parts(39.953956, 20.264115);
+        assert!((net - 19.689841).abs() < 1e-9, "net={net}");
+        assert!((20.602111 - net - 0.912269).abs() < 2e-6); // 6-dp printed inputs
+        // Gain/eff restate: +10*log10(deep/net) = +0.1967 dB.
+        let restate_db = 10.0 * (20.602111 / net).log10();
+        assert!((restate_db - 0.1967).abs() < 1e-3, "restate={restate_db}");
+        // Corrected balance vs box Prad 9.016053, P_loss 10.836420:
+        // (9.016053 - (net - 10.836420)) / net = +0.826% (<=1% bar).
+        let balance = (9.016053 - (net - 10.836420)) / net;
+        assert!((balance - 0.00826).abs() < 1e-4, "balance={balance}");
+    }
+
+    #[test]
+    fn quad_power_w_picks_imaginary_part() {
+        // T = j*2 on DOF 0, x0 = 3+4j: x^H T x = 25 * 2j, Im = 50.
+        // omega chosen so 2*omega*mu0 = 10 -> P = 5 W.
+        let omega = 5.0 / MU0;
+        let triplets = vec![(0usize, 0usize, Complex64::new(0.0, 2.0))];
+        let x = vec![Complex64::new(3.0, 4.0), Complex64::new(1.0, -1.0)];
+        assert!((quad_power_w(&triplets, &x, omega) - 5.0).abs() < 1e-9);
+        // A purely real (reactive) triplet carries no power.
+        let reactive = vec![(0usize, 0usize, Complex64::new(2.0, 0.0))];
+        assert!(quad_power_w(&reactive, &x, omega).abs() < 1e-12);
+        // Off-diagonal: T01 = j, x = [1, j]: conj(1)*j*j = -1 (real),
+        // so Im = 0; T01 = 1 gives conj(1)*1*j = j, Im = 1 -> 0.1 W.
+        let off_j = vec![(0usize, 1usize, Complex64::new(0.0, 1.0))];
+        let x2 = vec![Complex64::new(1.0, 0.0), Complex64::new(0.0, 1.0)];
+        assert!(quad_power_w(&off_j, &x2, omega).abs() < 1e-12);
+        let off_r = vec![(0usize, 1usize, Complex64::new(1.0, 0.0))];
+        assert!((quad_power_w(&off_r, &x2, omega) - 0.1).abs() < 1e-12);
     }
 
     #[test]

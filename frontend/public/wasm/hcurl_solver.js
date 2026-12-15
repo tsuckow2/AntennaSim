@@ -17,7 +17,7 @@
  *
  * Build: `cargo build --release --target wasm32-unknown-unknown` produces
  * `target/wasm32-unknown-unknown/release/hcurl_fem.wasm`; copy it next to
- * this file as `hcurl_solver.wasm` (see ../../README.md).
+ * this file as `hcurl_solver.wasm` (see ../README.md).
  */
 (function (global) {
   "use strict";

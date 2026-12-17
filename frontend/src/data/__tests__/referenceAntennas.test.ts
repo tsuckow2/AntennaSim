@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { executeParametricScript } from "../../dsl/executor";
-import { validateFEMSweep } from "../../engine/fem";
+import { selectFEMPort, validateFEMSweep } from "../../engine/fem";
+import { estimateFEMTetCount } from "../../engine/mesh";
 import { REFERENCE_ANTENNAS } from "../referenceAntennas";
 
 function hasErrorDiagnostic(diagnostics: { severity?: string }[]): boolean {
@@ -99,6 +100,47 @@ describe("reference antennas catalog", () => {
     // result must carry the pinned ~5151 MHz crossing.
     expect(dgs?.assumptions.join(" ")).toMatch(/2\.5 mm/);
     expect(dgs?.standingResult).toMatch(/5151/);
+  });
+
+  it("keeps every modeled Quick preset browser-sized (≤200k tets)", async () => {
+    // 2026-12-17: uniform-air Quick meshed Snyder to 1,123,584 tets and
+    // trapped the browser solver on allocation failure. Quick presets
+    // must stay within the browser budget; Fine presets are exempt
+    // (native/desktop) and are rejected by worker preflight instead.
+    for (const entry of REFERENCE_ANTENNAS.filter((a) => a.status === "modeled")) {
+      const quick = entry.meshOptions![0]!;
+      expect(quick.id).toBe("quick");
+      const { ir } = await executeParametricScript(entry.dslSource!, {
+        ...entry.dslParams,
+        ...quick.dslParams,
+      });
+      expect(ir).toBeDefined();
+      const port = selectFEMPort({
+        model_ir: ir!,
+        start_mhz: entry.sweepBand!.startMhz,
+        stop_mhz: entry.sweepBand!.stopMhz,
+        steps: quick.steps,
+        mesh_size_m: quick.meshSizeM,
+        reference_impedance_ohms: 50,
+      });
+      const tets = estimateFEMTetCount(
+        ir!,
+        quick.meshSizeM,
+        port,
+        quick.airGrading ? { airGrading: {} } : undefined,
+      );
+      expect(tets, `${entry.id} Quick tet count`).toBeLessThanOrEqual(200_000);
+      // Pinned 2026-12-17 counts (graded air + board margins): a change
+      // here means the Quick mesh changed and its re-grade is stale.
+      const pinned: Record<string, number> = {
+        snyder: 192_372,
+        ansof: 197_064,
+        dipole: 57_222,
+        "dgs-58": 191_520,
+        "patch-908": 85_680,
+      };
+      expect(tets, `${entry.id} Quick tet count (pinned)`).toBe(pinned[entry.id]);
+    }
   });
 
   it("flags AN-SOF with its standing triple-miss note instead of a chip input", () => {

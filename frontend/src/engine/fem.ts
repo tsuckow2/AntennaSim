@@ -64,6 +64,12 @@ export interface FEMSimulationRequest {
   stop_mhz: number;
   steps: number;
   mesh_size_m: number;
+  /**
+   * Grade pure-air tensor intervals geometrically away from the geometry
+   * (browser-sized Quick meshes). Absent/false = uniform air at
+   * mesh_size_m, exactly the pre-grading mesh.
+   */
+  mesh_air_grading?: boolean;
   reference_impedance_ohms: number;
   port_id?: string;
   /**

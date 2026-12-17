@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { ModelIR } from "../../dsl/model-ir";
 import {
   buildFEMMesh,
+  estimateFEMTetCount,
   FEM_ATTR_CONDUCTOR_PEC,
   FEM_ATTR_EXTERIOR_ABSORBING,
   FEM_ATTR_PORT_NEGATIVE,
@@ -353,5 +354,26 @@ describe("FEM mesh pipeline", () => {
     expect(mesh.portPositiveFacets.length).toBe(0);
     expect(mesh.portNegativeFacets.length).toBe(0);
     expect(mesh.warnings.some((warning) => /No lumped port/.test(warning))).toBe(true);
+  });
+
+  it("grades pure-air intervals only when opted in, and estimates tet count exactly", () => {
+    const uniform = buildFEMMesh(patchIR(), 0.0025);
+    const graded = buildFEMMesh(patchIR(), 0.0025, undefined, { airGrading: {} });
+    // Air padding (10 mm) coarsens geometrically; geometry resolution and
+    // region assignment are untouched, so the mesh stays conforming with
+    // strictly fewer tets.
+    expect(graded.statistics.elements).toBeLessThan(uniform.statistics.elements);
+    expect(graded.statistics.min_quality).toBeGreaterThan(0);
+    expect(regionHistogram(graded).get(1001)).toBe(regionHistogram(uniform).get(1001));
+    // The estimator (planes only) matches both builds exactly — it is
+    // what the worker preflights against the browser budget.
+    expect(estimateFEMTetCount(patchIR(), 0.0025)).toBe(uniform.statistics.elements);
+    expect(estimateFEMTetCount(patchIR(), 0.0025, undefined, { airGrading: {} })).toBe(
+      graded.statistics.elements,
+    );
+    // Deterministic.
+    const again = buildFEMMesh(patchIR(), 0.0025, undefined, { airGrading: {} });
+    expect([...again.vertices]).toEqual([...graded.vertices]);
+    expect([...again.tetrahedra]).toEqual([...graded.tetrahedra]);
   });
 });

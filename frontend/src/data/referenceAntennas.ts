@@ -42,6 +42,19 @@ export interface ReferenceMeshOption {
   label: string;
   meshSizeM: number;
   steps: number;
+  /**
+   * DSL parameter overrides for this mesh preset (merged over schema
+   * defaults and the card's dslParams). Quick presets use this to coarsen
+   * the substrate xy hint together with meshSizeM.
+   */
+  dslParams?: Record<string, number>;
+  /**
+   * Grade pure-air mesh intervals away from the geometry. Quick presets
+   * are browser-sized (≤ ~200k tets, 2026-12-17): uniform air at the
+   * substrate resolution meshed the Snyder card to 1,123,584 tets and
+   * trapped the solver on allocation failure.
+   */
+  airGrading?: boolean;
 }
 
 export interface ReferenceSweepBand {
@@ -122,10 +135,11 @@ export const REFERENCE_ANTENNAS: ReferenceAntenna[] = [
       "No literature S11 depth is published; the S11 row is judged by the patch-class bar (−12 dB) alone.",
       "Campaign FEM (Task 2 pass): 2406.53 MHz (−1.25%), Rin 40.28 Ω, S11min −23.56 dB, bandwidth 51.32 MHz. Campaign FDTD (production keep-out N=24): 2395.5 MHz (−1.70%), Rin 38.45 Ω, S11min −21.21 dB, bandwidth ~50 MHz.",
       "Air-side-z 1.25 refinement is RAM-blocked (~10.4 GB estimated vs ~10.27 GB on Anvil).",
+      "Browser Quick mesh (2.5 mm with graded air/board margins, 192,372 tets; re-graded 2026-12-17): S11 dip 2275 MHz (−6.7% vs HFSS; X=0 crossing 2292 MHz), Rin 39.6 Ω at the dip, S11min −14.74 dB, −10 dB bandwidth 44.6 MHz. Coarse-mesh f0 reads low against the Task 2 anchor; Rin/S11/BW are in family. Quick previously meshed uniform air to 1,123,584 tets and trapped the browser solver on allocation failure.",
     ],
     sweepBand: { startMhz: 2250, stopMhz: 2550 },
     meshOptions: [
-      { id: "quick", label: "Quick (2.5 mm)", meshSizeM: 0.0025, steps: 13 },
+      { id: "quick", label: "Quick (2.5 mm)", meshSizeM: 0.0025, steps: 13, airGrading: true },
       { id: "fine", label: "Fine (1.25 mm)", meshSizeM: 0.00125, steps: 25 },
     ],
   },
@@ -147,6 +161,7 @@ export const REFERENCE_ANTENNAS: ReferenceAntenna[] = [
     notes: [
       "Patch 30 (x) × 38 (y) mm; probe 6.8 mm from the −x edge (centre x = −8.2 mm).",
       "No literature S11 depth or bandwidth is published for this antenna.",
+      "Browser Quick mesh (2.5 mm with graded air/board margins, 197,064 tets) is sized to run in the browser; the standing verdict above is unchanged.",
     ],
     uncertaintyNote:
       "Standing result: triple miss after the full refinement ladder (combined L4 + air-z 2.5: 2227.1 MHz, ~97 Ω, ~−9.9 dB). New runs show deltas only — this page does not re-litigate that verdict.",
@@ -154,7 +169,7 @@ export const REFERENCE_ANTENNAS: ReferenceAntenna[] = [
       "AN-SOF triple miss stands: 2227.1 MHz (−7.2% vs 2.400 GHz), ~97 Ω, ~−9.9 dB. The ±3% band edge is 2328 MHz; stacking more z/air-z refinement cannot close the ~101 MHz gap (combined step only +4.0 MHz over L4 alone).",
     sweepBand: { startMhz: 2150, stopMhz: 2500 },
     meshOptions: [
-      { id: "quick", label: "Quick (2.5 mm)", meshSizeM: 0.0025, steps: 15 },
+      { id: "quick", label: "Quick (2.5 mm)", meshSizeM: 0.0025, steps: 15, airGrading: true },
       { id: "fine", label: "Fine (1.25 mm)", meshSizeM: 0.00125, steps: 29 },
     ],
   },
@@ -497,12 +512,13 @@ export const REFERENCE_ANTENNAS: ReferenceAntenna[] = [
       "Depth sensitivity (Anvil): 1.5 mm → ~5131 MHz, Rin ~120 Ω, S11 ~−7.7 dB (frequency AND impedance miss); 3.5 mm → no crossing in 5000–5325 MHz. Depth moves f0 only ~20 MHz/mm — the −13.4% miss is firm, not a notch-depth artifact.",
       "Six of six geometries now read low on resonance (Snyder −2.9%, AN-SOF −7.9%, monopole −6.6%, circular −6.8%, dipole ~−11%, 5.8 GHz −13.4%).",
       "No bandwidth bar is encoded: the 270 MHz target is CST-simulated, and the browser quick sweep's interpolated bandwidth is shown as a delta only.",
+      "Browser Quick mesh (1.5 mm with graded air/board margins, 191,520 tets) is sized to run in the browser; the standing verdict above is unchanged.",
     ],
     standingResult:
       "5.8 GHz verdict FIRM: frequency miss −13.4% (crossing ~5151 MHz at depth 2.5 mm vs simulated 5.95 GHz); resistance and S11 pass. Depth sensitivity (1.5 mm → ~5131 MHz; 3.5 mm → no crossing) moves f0 only ~20 MHz/mm, so the miss is not a notch-depth artifact.",
     sweepBand: { startMhz: 5000, stopMhz: 6100 },
     meshOptions: [
-      { id: "quick", label: "Quick (2.5 mm)", meshSizeM: 0.0025, steps: 45 },
+      { id: "quick", label: "Quick (1.5 mm)", meshSizeM: 0.0015, steps: 45, dslParams: { xyMm: 1.5 }, airGrading: true },
       { id: "fine", label: "Fine (1.25 mm)", meshSizeM: 0.00125, steps: 89 },
     ],
   },

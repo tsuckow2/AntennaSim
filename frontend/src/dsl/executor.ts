@@ -38,7 +38,12 @@ export async function executeParametricScript(code: string, values?: Record<stri
     runtime.dispose();
     return { diagnostics: [{ phase: "schema", message: error instanceof Error ? error.message : String(error) }] };
   }
-  const params = values ?? Object.fromEntries(Object.entries(schema.params).map(([key, definition]) => [key, "default" in definition ? definition.default : undefined]));
+  // Partial values merge over schema defaults, so a caller can override
+  // one parameter (e.g. a mesh option's xyMm) without restating the rest.
+  const params = {
+    ...Object.fromEntries(Object.entries(schema.params).map(([key, definition]) => [key, "default" in definition ? definition.default : undefined])),
+    ...values,
+  };
   const { api, ir } = createGeometryApi(schema.version);
   const apiObject = vm.newObject();
   addApi("material", (name, spec) => api.material(String(name), spec as Parameters<typeof api.material>[1]), apiObject);

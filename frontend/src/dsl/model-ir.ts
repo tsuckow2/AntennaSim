@@ -42,7 +42,7 @@ export interface LumpedPort {
 /**
  * Coaxial wave-port feed: a square coax section modeled in the mesh
  * below a ground plane, driven by the FEM solver's TEM wave port (see
- * `fem-coax.ts` / the native `coax.rs`). The axis is vertical (+z)
+ * the native `coax.rs`). The axis is vertical (+z)
  * through `center`. The mesher injects the feed geometry (pin,
  * dielectric annulus, outer-conductor frame) and holes the feed column
  * out of any user box/sheet that crosses it, so the model only needs

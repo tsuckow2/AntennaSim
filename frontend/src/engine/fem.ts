@@ -3,8 +3,8 @@ import { resolveCoaxPort, validateModelIR } from "../dsl/model-ir";
 import type { FEMMeshArtifact } from "./mesh";
 import type { FrequencyResult } from "../api/nec";
 import { identifyResonance, type ReactanceCrossing } from "../utils/resonance";
-import type { CoaxPortSpec } from "./fem-coax";
-import type { ExcludeBox } from "./fem-solver";
+/** Axis-aligned exclusion box [xmin, ymin, zmin, xmax, ymax, zmax], meters. */
+export type ExcludeBox = readonly [number, number, number, number, number, number];
 
 export type FEMPointStatus = "ok" | "non_finite" | "solver_error" | "cancelled" | "timeout";
 
@@ -80,11 +80,11 @@ export interface FEMSimulationRequest {
 
 export interface FEMSimulationResult {
   simulation_id: string;
-  engine: "hcurl-wasm" | "fem-typescript";
+  engine: "hcurl-wasm";
   computed_in_ms: number;
   /**
-   * Rayon worker thread count used by a native H(curl) solve. Absent for the
-   * TypeScript fallback (and for results produced before this field existed).
+   * Rayon worker thread count used by the native H(curl) solve. Absent for
+   * results produced before this field existed.
    */
   threads?: number;
   mesh: FEMMeshArtifact["statistics"] & { warnings: string[] };
@@ -402,11 +402,10 @@ export function selectFEMPort(request: FEMSimulationRequest): { positive: [numbe
 }
 
 /**
- * Everything a solver needs to run the selected port as a coax wave
+ * Everything the solver needs to run the selected port as a coax wave
  * port, or null when the selected port is a lumped port: the native
  * request metadata fragment (`coax_port` + `exclude_boxes`, the exact
- * shape the hcurl ABI parses) and the TypeScript fallback's solver
- * input fragment. The exclusion box removes the air stub behind the
+ * shape the hcurl ABI parses). The exclusion box removes the air stub behind the
  * port plane (out to the domain wall) so the plane is a true boundary.
  */
 export interface FEMCoaxRunConfig {
@@ -420,10 +419,6 @@ export interface FEMCoaxRunConfig {
       eps_diel: number;
     };
     exclude_boxes: [number, number, number, number, number, number][];
-  };
-  solver: {
-    coaxPort: CoaxPortSpec;
-    excludeBoxes: ExcludeBox[];
   };
 }
 
@@ -461,17 +456,6 @@ export function buildFEMCoaxRunConfig(request: FEMSimulationRequest): FEMCoaxRun
         eps_diel: dielectric.epsilon_r,
       },
       exclude_boxes: [[...excludeBox]],
-    },
-    solver: {
-      coaxPort: {
-        center: [cx, cy],
-        zPort: spec.portZ,
-        zRef: spec.refZ,
-        halfPin: spec.halfPin,
-        halfDiel: spec.halfDiel,
-        epsDiel: dielectric.epsilon_r,
-      },
-      excludeBoxes: [excludeBox],
     },
   };
 }

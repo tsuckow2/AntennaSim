@@ -12,8 +12,12 @@
 //! - [`geometry`]: Snyder patch voxelization.
 //! - [`source`]: Gaussian source, V/I probes, on-the-fly DFT.
 //! - [`solver`]: time-stepping loop.
+//! - [`api`]: JSON request/response + chunked session (FDTD-in-UI).
+//! - [`ffi`]: raw `extern "C"` session ABI for the WASM host.
 
+pub mod api;
 pub mod cpml;
+pub mod ffi;
 pub mod geometry;
 pub mod ntff;
 #[cfg(feature = "gpu")]

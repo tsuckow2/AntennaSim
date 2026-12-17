@@ -4,6 +4,7 @@
  * Runs simulations entirely in the browser via Web Workers:
  * - `simulate` / `simulateAdvanced` → worker.ts
  * - `optimize` → worker-optimizer.ts
+ * - `simulateFEM` → worker-fem.ts, `simulateFDTD` → worker-fdtd.ts
  * - `importFile` / `exportFile` → inline (no WASM needed, pure TS parsers)
  *
  * Used when VITE_ENGINE=wasm (GitHub Pages / static deployment).
@@ -26,6 +27,8 @@ import { exportMaa } from "../parsers/maa-export";
 import { buildCardDeck } from "../parsers/nec-input";
 import { FEMRunAbortedError, createStatusOnlyFEMResult, type FEMSimulationRequest, type FEMSimulationResult } from "../fem";
 import type { FEMWorkerMessage, FEMWorkerResponse } from "./worker-fem";
+import { FDTDRunAbortedError, type FDTDSimulationRequest, type FDTDSimulationResult } from "../fdtd";
+import type { FDTDWorkerMessage, FDTDWorkerResponse } from "./worker-fdtd";
 import type {
   WorkerRequest,
   WorkerResponse,
@@ -54,6 +57,20 @@ export interface FEMProgressInfo {
   stage: "meshing" | "loading-native" | "solving";
 }
 
+/**
+ * Watchdog for the FDTD worker: maximum time without a progress message
+ * before the run is treated as hung. The worker posts progress every
+ * chunk of steps, so this only fires on a genuinely stuck solve.
+ */
+const FDTD_PROGRESS_TIMEOUT_MS = 15 * 60 * 1000;
+
+/** Progress update from the FDTD worker for a single in-flight run. */
+export interface FDTDProgressInfo {
+  stepsDone: number;
+  stepsTotal: number;
+  stage: "validating" | "loading-native" | "solving";
+}
+
 // ---------------------------------------------------------------------------
 // Worker pool (single worker per type, lazy-initialized)
 // ---------------------------------------------------------------------------
@@ -62,6 +79,8 @@ let simWorker: Worker | null = null;
 let optWorker: Worker | null = null;
 let femWorker: Worker | null = null;
 let femWorkerGeneration = 0;
+let fdtdWorker: Worker | null = null;
+let fdtdWorkerGeneration = 0;
 
 function getSimWorker(): Worker {
   if (!simWorker) {
@@ -96,6 +115,21 @@ function resetFemWorker(): void {
   femWorker = null;
   femWorkerListenerAttached = false;
   getFemWorker();
+}
+
+function getFdtdWorker(): Worker {
+  if (!fdtdWorker) {
+    fdtdWorker = new Worker(new URL("./worker-fdtd.ts", import.meta.url), { type: "module" });
+    fdtdWorkerGeneration += 1;
+  }
+  return fdtdWorker;
+}
+
+function resetFdtdWorker(): void {
+  fdtdWorker?.terminate();
+  fdtdWorker = null;
+  fdtdWorkerListenerAttached = false;
+  getFdtdWorker();
 }
 
 // ---------------------------------------------------------------------------
@@ -188,6 +222,79 @@ function resetFemWatchdog(id: string): void {
   pending.timeoutId = createFemWatchdog(id);
 }
 
+const pendingFDTDRequests = new Map<string, {
+  generation: number;
+  request: FDTDSimulationRequest;
+  resolve: (result: FDTDSimulationResult) => void;
+  reject: (error: Error) => void;
+  timeoutId: ReturnType<typeof setTimeout>;
+  onProgress?: (progress: FDTDProgressInfo) => void;
+}>();
+let fdtdWorkerListenerAttached = false;
+
+function ensureFDTDWorkerListener(): void {
+  if (fdtdWorkerListenerAttached) return;
+  fdtdWorkerListenerAttached = true;
+  getFdtdWorker().addEventListener("message", (event: MessageEvent<FDTDWorkerResponse>) => {
+    if (event.data.generation !== fdtdWorkerGeneration) return;
+    const data = event.data;
+    if (data.type === "progress") {
+      const pending = pendingFDTDRequests.get(data.id);
+      if (!pending) return;
+      resetFdtdWatchdog(data.id);
+      pending.onProgress?.({
+        stepsDone: data.steps_done,
+        stepsTotal: data.steps_total,
+        stage: data.stage,
+      });
+      return;
+    }
+    const pending = pendingFDTDRequests.get(data.id);
+    if (!pending) return;
+    clearTimeout(pending.timeoutId);
+    pendingFDTDRequests.delete(data.id);
+    if (data.type === "success") pending.resolve(data.result);
+    else pending.reject(new Error(data.message));
+  });
+  getFdtdWorker().addEventListener("error", (event) => {
+    const error = new Error(`FDTD worker error: ${event.message}`);
+    for (const [id, pending] of pendingFDTDRequests) {
+      clearTimeout(pending.timeoutId);
+      pending.reject(error);
+      pendingFDTDRequests.delete(id);
+    }
+    resetFdtdWorker();
+  });
+}
+
+function rejectPendingFdtdRequestsAsAborted(kind: "cancelled" | "timeout", message: string): void {
+  for (const [id, pending] of pendingFDTDRequests) {
+    clearTimeout(pending.timeoutId);
+    pending.reject(new FDTDRunAbortedError(kind, message));
+    pendingFDTDRequests.delete(id);
+  }
+}
+
+/** Start (or restart) the hung-worker watchdog for a pending FDTD request. */
+function createFdtdWatchdog(id: string): ReturnType<typeof setTimeout> {
+  return setTimeout(() => {
+    const pending = pendingFDTDRequests.get(id);
+    if (!pending || pending.generation !== fdtdWorkerGeneration) return;
+    rejectPendingFdtdRequestsAsAborted(
+      "timeout",
+      `FDTD run timed out after ${FDTD_PROGRESS_TIMEOUT_MS / 60000} minutes without progress`,
+    );
+    resetFdtdWorker();
+  }, FDTD_PROGRESS_TIMEOUT_MS);
+}
+
+function resetFdtdWatchdog(id: string): void {
+  const pending = pendingFDTDRequests.get(id);
+  if (!pending || pending.generation !== fdtdWorkerGeneration) return;
+  clearTimeout(pending.timeoutId);
+  pending.timeoutId = createFdtdWatchdog(id);
+}
+
 // ---------------------------------------------------------------------------
 // Worker message handlers (set up lazily)
 // ---------------------------------------------------------------------------
@@ -271,6 +378,47 @@ export function cancelBrowserFEM(): void {
 }
 
 // ---------------------------------------------------------------------------
+// Browser FDTD entry points (engine-independent)
+// ---------------------------------------------------------------------------
+
+/**
+ * Run an FDTD simulation directly in the browser via the FDTD Web Worker
+ * (Rust fdtd_solver.wasm; no fallback — a load failure is a clear error).
+ * Engine-independent like runBrowserFEM, so pages can offer it in any build.
+ */
+export function runBrowserFDTD(
+  request: FDTDSimulationRequest,
+  onProgress?: (progress: FDTDProgressInfo) => void,
+): Promise<FDTDSimulationResult> {
+  ensureFDTDWorkerListener();
+  const id = generateId();
+  const generation = fdtdWorkerGeneration;
+  const message: FDTDWorkerMessage = {
+    type: "fdtd_simulate",
+    id,
+    generation,
+    request,
+  };
+  return new Promise<FDTDSimulationResult>((resolve, reject) => {
+    pendingFDTDRequests.set(id, {
+      generation,
+      request,
+      resolve,
+      reject,
+      timeoutId: createFdtdWatchdog(id),
+      ...(onProgress ? { onProgress } : {}),
+    });
+    getFdtdWorker().postMessage(message);
+  });
+}
+
+/** Cancel any in-flight browser FDTD run. */
+export function cancelBrowserFDTD(): void {
+  rejectPendingFdtdRequestsAsAborted("cancelled", "FDTD run cancelled");
+  resetFdtdWorker();
+}
+
+// ---------------------------------------------------------------------------
 // WasmEngine
 // ---------------------------------------------------------------------------
 
@@ -281,6 +429,14 @@ export class WasmEngine implements SimulationEngine {
 
   async simulateFEM(request: FEMSimulationRequest): Promise<FEMSimulationResult> {
     return runBrowserFEM(request);
+  }
+
+  cancelFDTD(): void {
+    cancelBrowserFDTD();
+  }
+
+  async simulateFDTD(request: FDTDSimulationRequest): Promise<FDTDSimulationResult> {
+    return runBrowserFDTD(request);
   }
 
   /**

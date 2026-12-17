@@ -1,8 +1,15 @@
 //! Time-stepping: Yee E/H updates, CPML, PEC, resistive source, V/I sampling.
 //!
-//! The H and E updates are each fused into a single z-slab-parallel pass
-//! (Hx/Hy/Hz together; Ex/Ey/Ez together) to stream the field arrays once.
+//! The non-ADE H and E updates run as per-component k-slab kernels
+//! (`hx_slab` … `ez_slab`): on native targets each component's slabs
+//! are distributed over rayon (`par_chunks_mut`); on wasm32, and
+//! natively with `FDTD_SERIAL=1`, the identical kernels run serially
+//! slab by slab. Every cell's arithmetic is independent of the slab
+//! schedule, so serial and parallel results are bit-identical (pinned
+//! by `parallel_matches_serial_bit_exact`). The ADE form
+//! (`update_h_ade`/`update_e_ade`) stays serial.
 
+#[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 
 use crate::cpml::{ade_terms, AdeCpml, Cpml};
@@ -320,8 +327,29 @@ impl Fdtd {
 ///
 /// Standard Yee update (no thin-wire H correction; the Holland/Simpson wire
 /// couples via the E-field, not via modified H updates).
+///
+/// Native: k-slab parallel via rayon unless `FDTD_SERIAL` is set
+/// (to anything but `0`/empty), which forces the serial driver —
+/// the testing/timing baseline. wasm32: always serial. Both drivers
+/// call the same slab kernels, so results are bit-identical either
+/// way.
 pub fn update_h(g: &mut YeeGrid, dt: f32) {
-    update_h_impl::<false>(g, dt, &mut None);
+    #[cfg(not(target_arch = "wasm32"))]
+    if !serial_forced() {
+        update_h_parallel(g, dt);
+        return;
+    }
+    update_h_serial(g, dt);
+}
+
+/// `FDTD_SERIAL` env gate (native only; read once). Set and not
+/// `0`/empty forces the serial update drivers and serial
+/// `apply_pec`, for bit-exactness tests and serial timing baselines.
+#[cfg(not(target_arch = "wasm32"))]
+fn serial_forced() -> bool {
+    static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORCED
+        .get_or_init(|| std::env::var_os("FDTD_SERIAL").is_some_and(|v| !v.is_empty() && v != "0"))
 }
 
 /// Phase-3a ADE form of `update_h` (env CPML_FORM=ade): the CPML
@@ -357,6 +385,169 @@ fn stretch<const ADE: bool>(
     }
 }
 
+/// Read-only context for the non-ADE H slab kernels: the E arrays
+/// and inverse-spacing tables every Hx/Hy/Hz slab reads. The
+/// per-cell expressions in the kernels are the `ADE = false`
+/// instance of `update_h_impl` below, verbatim (the `stretch`
+/// identity dropped); only the index arithmetic is slab-local.
+#[derive(Clone, Copy)]
+struct HCtx<'a> {
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    c: f32,
+    ex: &'a [f32],
+    ey: &'a [f32],
+    ez: &'a [f32],
+    idxn: &'a [f32],
+    idyn: &'a [f32],
+    idzn: &'a [f32],
+}
+
+
+/// Hx slab k (0..=nz): `nx × (ny+1)`, row j at `j·nx`.
+/// Hx(i,j,k) −= c·[(Ey(k+1)−Ey(k))·idzn − (Ez(j+1)−Ez(j))·idyn],
+/// out-of-bounds E = 0.
+fn hx_slab(ctx: &HCtx, k: usize, slab: &mut [f32]) {
+    let (nx, ny, nz) = (ctx.nx, ctx.ny, ctx.nz);
+    let idzn = ctx.idzn[(k + 1).min(nz)];
+    for j in 0..=ny {
+        let idyn = ctx.idyn[(j + 1).min(ny)];
+        // Row bases in ey (slab stride (ny+1)·nx) / ez (ny·nx);
+        // None = the out-of-bounds plane the serial guards zero.
+        let ey_k = (k < nz).then_some((k * (ny + 1) + j) * nx);
+        let ey_kp = (k + 1 < nz).then_some(((k + 1) * (ny + 1) + j) * nx);
+        let ez_j = (j < ny).then_some((k * ny + j) * nx);
+        let ez_jp = (j + 1 < ny).then_some((k * ny + j + 1) * nx);
+        for i in 0..nx {
+            let ey_k = ey_k.map_or(0.0, |b| ctx.ey[b + i]);
+            let ey_kp = ey_kp.map_or(0.0, |b| ctx.ey[b + i]);
+            let ez_j = ez_j.map_or(0.0, |b| ctx.ez[b + i]);
+            let ez_jp = ez_jp.map_or(0.0, |b| ctx.ez[b + i]);
+            let d1 = (ey_kp - ey_k) * idzn;
+            let d2 = (ez_jp - ez_j) * idyn;
+            slab[j * nx + i] -= ctx.c * (d1 - d2);
+        }
+    }
+}
+
+/// Hy slab k (0..=nz): `(nx+1) × ny`, row j at `j·(nx+1)`.
+/// Hy(i,j,k) −= c·[(Ez(i+1)−Ez(i))·idxn − (Ex(k+1)−Ex(k))·idzn],
+/// out-of-bounds E = 0.
+fn hy_slab(ctx: &HCtx, k: usize, slab: &mut [f32]) {
+    let (nx, ny, nz) = (ctx.nx, ctx.ny, ctx.nz);
+    let idzn = ctx.idzn[(k + 1).min(nz)];
+    for j in 0..ny {
+        let ez_row = (k * ny + j) * nx;
+        let ex_k = (k < nz).then_some((k * ny + j) * (nx + 1));
+        let ex_kp = (k + 1 < nz).then_some(((k + 1) * ny + j) * (nx + 1));
+        for i in 0..=nx {
+            let ez_i = if i < nx { ctx.ez[ez_row + i] } else { 0.0 };
+            let ez_ip = if i + 1 < nx {
+                ctx.ez[ez_row + i + 1]
+            } else {
+                0.0
+            };
+            let ex_k = ex_k.map_or(0.0, |b| ctx.ex[b + i]);
+            let ex_kp = ex_kp.map_or(0.0, |b| ctx.ex[b + i]);
+            let d1 = (ez_ip - ez_i) * ctx.idxn[(i + 1).min(nx)];
+            let d2 = (ex_kp - ex_k) * idzn;
+            slab[j * (nx + 1) + i] -= ctx.c * (d1 - d2);
+        }
+    }
+}
+
+/// Hz slab k (0..nz): `(nx+1) × (ny+1)`, row j at `j·(nx+1)`.
+/// Hz(i,j,k) −= c·[(Ex(j+1)−Ex(j))·idyn − (Ey(i+1)−Ey(i))·idxn],
+/// out-of-bounds E = 0 (the j = ny / i = nx fringe re-reads the
+/// last interior row/column, exactly as `update_h_impl` does).
+fn hz_slab(ctx: &HCtx, k: usize, slab: &mut [f32]) {
+    let (nx, ny) = (ctx.nx, ctx.ny);
+    for j in 0..=ny {
+        let idyn = ctx.idyn[(j + 1).min(ny)];
+        let ex_j = (k * ny + j.min(ny - 1)) * (nx + 1);
+        let ex_jp = (j + 1 < ny).then_some((k * ny + j + 1) * (nx + 1));
+        let ey_row = (k * (ny + 1) + j) * nx;
+        for i in 0..=nx {
+            let ex_j = ctx.ex[ex_j + i];
+            let ex_jp = ex_jp.map_or(0.0, |b| ctx.ex[b + i]);
+            let ey_i = ctx.ey[ey_row + i.min(nx - 1)];
+            let ey_ip = if i + 1 < nx {
+                ctx.ey[ey_row + i + 1]
+            } else {
+                0.0
+            };
+            let d1 = (ex_jp - ex_j) * idyn;
+            let d2 = (ey_ip - ey_i) * ctx.idxn[(i + 1).min(nx)];
+            slab[j * (nx + 1) + i] -= ctx.c * (d1 - d2);
+        }
+    }
+}
+
+/// Serial H driver: the slab kernels in k order, component by
+/// component (the wasm32 path, and the native `FDTD_SERIAL` path).
+fn update_h_serial(g: &mut YeeGrid, dt: f32) {
+    // Field-level borrows so the E slices in ctx coexist with the
+    // &mut H slabs below (disjoint fields).
+    let mu0 = 4.0e-7 * std::f32::consts::PI;
+    let ctx = HCtx {
+        nx: g.nx,
+        ny: g.ny,
+        nz: g.nz,
+        c: dt / mu0,
+        ex: &g.ex,
+        ey: &g.ey,
+        ez: &g.ez,
+        idxn: &g.idxn,
+        idyn: &g.idyn,
+        idzn: &g.idzn,
+    };
+    let (nx, ny) = (g.nx, g.ny);
+    for (k, slab) in g.hx.chunks_mut(nx * (ny + 1)).enumerate() {
+        hx_slab(&ctx, k, slab);
+    }
+    for (k, slab) in g.hy.chunks_mut((nx + 1) * ny).enumerate() {
+        hy_slab(&ctx, k, slab);
+    }
+    for (k, slab) in g.hz.chunks_mut((nx + 1) * (ny + 1)).enumerate() {
+        hz_slab(&ctx, k, slab);
+    }
+}
+
+/// Parallel H driver (native): each component's k-slabs are
+/// independent (reads only E, writes only its own slab), so rayon
+/// distributes them; per-cell arithmetic is unchanged.
+#[cfg(not(target_arch = "wasm32"))]
+fn update_h_parallel(g: &mut YeeGrid, dt: f32) {
+    // Field-level borrows so the E slices in ctx coexist with the
+    // &mut H slabs below (disjoint fields).
+    let mu0 = 4.0e-7 * std::f32::consts::PI;
+    let ctx = HCtx {
+        nx: g.nx,
+        ny: g.ny,
+        nz: g.nz,
+        c: dt / mu0,
+        ex: &g.ex,
+        ey: &g.ey,
+        ez: &g.ez,
+        idxn: &g.idxn,
+        idyn: &g.idyn,
+        idzn: &g.idzn,
+    };
+    let (nx, ny) = (g.nx, g.ny);
+    g.hx.par_chunks_mut(nx * (ny + 1))
+        .enumerate()
+        .for_each(|(k, slab)| hx_slab(&ctx, k, slab));
+    g.hy.par_chunks_mut((nx + 1) * ny)
+        .enumerate()
+        .for_each(|(k, slab)| hy_slab(&ctx, k, slab));
+    g.hz.par_chunks_mut((nx + 1) * (ny + 1))
+        .enumerate()
+        .for_each(|(k, slab)| hz_slab(&ctx, k, slab));
+}
+
+/// ADE-form H update (serial; the non-ADE path uses the slab
+/// kernels above). Only instantiated with `ADE = true`.
 fn update_h_impl<const ADE: bool>(g: &mut YeeGrid, dt: f32, ade: &mut Option<&mut AdeCpml>) {
     let mu0 = 4.0e-7 * std::f32::consts::PI;
     let c = dt / mu0;
@@ -468,8 +659,17 @@ fn update_h_impl<const ADE: bool>(g: &mut YeeGrid, dt: f32, ade: &mut Option<&mu
     }
 }
 
+/// Standard Yee E update. Native: k-slab parallel via rayon
+/// unless `FDTD_SERIAL` forces serial; wasm32: always serial.
+/// Same slab kernels either way, so bit-identical (see
+/// `update_h`).
 pub fn update_e(g: &mut YeeGrid, m: &Materials) {
-    update_e_impl::<false>(g, m, &mut None);
+    #[cfg(not(target_arch = "wasm32"))]
+    if !serial_forced() {
+        update_e_parallel(g, m);
+        return;
+    }
+    update_e_serial(g, m);
 }
 
 /// Phase-3a ADE form of `update_e` (env CPML_FORM=ade); see
@@ -478,6 +678,183 @@ pub fn update_e_ade(g: &mut YeeGrid, m: &Materials, ade: &mut AdeCpml) {
     update_e_impl::<true>(g, m, &mut Some(ade));
 }
 
+/// Read-only context for the non-ADE E slab kernels: the H arrays
+/// and inverse-spacing tables. Per-cell expressions are the
+/// `ADE = false` instance of `update_e_impl` below, verbatim; the
+/// ca/cb coefficient slabs travel with each field slab.
+#[derive(Clone, Copy)]
+struct ECtx<'a> {
+    nx: usize,
+    ny: usize,
+    hx: &'a [f32],
+    hy: &'a [f32],
+    hz: &'a [f32],
+    idxc: &'a [f32],
+    idyc: &'a [f32],
+    idzc: &'a [f32],
+}
+
+
+/// Ex slab k (0..nz): `(nx+1) × ny`, row j at `j·(nx+1)`.
+/// Ex = ca·Ex + cb·[(Hy(k)−Hy(k−1))·idzc − (Hz(j)−Hz(j−1))·idyc],
+/// out-of-bounds H = 0.
+fn ex_slab(ctx: &ECtx, k: usize, slab: &mut [f32], ca: &[f32], cb: &[f32]) {
+    let (nx, ny) = (ctx.nx, ctx.ny);
+    let idzc = ctx.idzc[k];
+    for j in 0..ny {
+        let idyc = ctx.idyc[j];
+        let hz_j = (k * (ny + 1) + j) * (nx + 1);
+        let hz_jm = (j > 0).then_some((k * (ny + 1) + j - 1) * (nx + 1));
+        let hy_k = (k * ny + j) * (nx + 1);
+        let hy_km = (k > 0).then_some(((k - 1) * ny + j) * (nx + 1));
+        for i in 0..=nx {
+            let hz_j = ctx.hz[hz_j + i];
+            let hz_jm = hz_jm.map_or(0.0, |b| ctx.hz[b + i]);
+            let hy_k = ctx.hy[hy_k + i];
+            let hy_km = hy_km.map_or(0.0, |b| ctx.hy[b + i]);
+            let idx = j * (nx + 1) + i;
+            let d1 = (hy_k - hy_km) * idzc;
+            let d2 = (hz_j - hz_jm) * idyc;
+            slab[idx] = ca[idx] * slab[idx] + cb[idx] * (d1 - d2);
+        }
+    }
+}
+
+/// Ey slab k (0..nz): `nx × (ny+1)`, row j at `j·nx`.
+/// Ey = ca·Ey + cb·[(Hz(i)−Hz(i−1))·idxc − (Hx(k)−Hx(k−1))·idzc],
+/// out-of-bounds H = 0.
+fn ey_slab(ctx: &ECtx, k: usize, slab: &mut [f32], ca: &[f32], cb: &[f32]) {
+    let (nx, ny) = (ctx.nx, ctx.ny);
+    let idzc = ctx.idzc[k];
+    for j in 0..=ny {
+        let hx_k = (k * (ny + 1) + j) * nx;
+        let hx_km = (k > 0).then_some(((k - 1) * (ny + 1) + j) * nx);
+        let hz_row = (k * (ny + 1) + j) * (nx + 1);
+        for i in 0..nx {
+            let hx_k = ctx.hx[hx_k + i];
+            let hx_km = hx_km.map_or(0.0, |b| ctx.hx[b + i]);
+            let hz_i = ctx.hz[hz_row + i];
+            let hz_im = if i > 0 { ctx.hz[hz_row + i - 1] } else { 0.0 };
+            let idx = j * nx + i;
+            let d1 = (hz_i - hz_im) * ctx.idxc[i];
+            let d2 = (hx_k - hx_km) * idzc;
+            slab[idx] = ca[idx] * slab[idx] + cb[idx] * (d1 - d2);
+        }
+    }
+}
+
+/// Ez slab k (0..=nz): `nx × ny`, row j at `j·nx`.
+/// Ez = ca·Ez + cb·[(Hx(j)−Hx(j−1))·idyc − (Hy(i)−Hy(i−1))·idxc],
+/// out-of-bounds H = 0.
+fn ez_slab(ctx: &ECtx, k: usize, slab: &mut [f32], ca: &[f32], cb: &[f32]) {
+    let (nx, ny) = (ctx.nx, ctx.ny);
+    for j in 0..ny {
+        let idyc = ctx.idyc[j];
+        let hy_row = (k * ny + j) * (nx + 1);
+        let hx_j = (k * (ny + 1) + j) * nx;
+        let hx_jm = (j > 0).then_some((k * (ny + 1) + j - 1) * nx);
+        for i in 0..nx {
+            let hy_i = ctx.hy[hy_row + i];
+            let hy_im = if i > 0 { ctx.hy[hy_row + i - 1] } else { 0.0 };
+            let hx_j = ctx.hx[hx_j + i];
+            let hx_jm = hx_jm.map_or(0.0, |b| ctx.hx[b + i]);
+            let idx = j * nx + i;
+            let d1 = (hx_j - hx_jm) * idyc;
+            let d2 = (hy_i - hy_im) * ctx.idxc[i];
+            slab[idx] = ca[idx] * slab[idx] + cb[idx] * (d1 - d2);
+        }
+    }
+}
+
+/// Serial E driver: the slab kernels in k order, component by
+/// component (the wasm32 path, and the native `FDTD_SERIAL` path).
+fn update_e_serial(g: &mut YeeGrid, m: &Materials) {
+    // Field-level borrows so the H slices in ctx coexist with the
+    // &mut E slabs below (disjoint fields).
+    let ctx = ECtx {
+        nx: g.nx,
+        ny: g.ny,
+        hx: &g.hx,
+        hy: &g.hy,
+        hz: &g.hz,
+        idxc: &g.idxc,
+        idyc: &g.idyc,
+        idzc: &g.idzc,
+    };
+    let (nx, ny) = (g.nx, g.ny);
+    let ex_slab_len = (nx + 1) * ny;
+    for (k, ((slab, ca), cb)) in g
+        .ex
+        .chunks_mut(ex_slab_len)
+        .zip(m.ca_x.chunks(ex_slab_len))
+        .zip(m.cb_x.chunks(ex_slab_len))
+        .enumerate()
+    {
+        ex_slab(&ctx, k, slab, ca, cb);
+    }
+    let ey_slab_len = nx * (ny + 1);
+    for (k, ((slab, ca), cb)) in g
+        .ey
+        .chunks_mut(ey_slab_len)
+        .zip(m.ca_y.chunks(ey_slab_len))
+        .zip(m.cb_y.chunks(ey_slab_len))
+        .enumerate()
+    {
+        ey_slab(&ctx, k, slab, ca, cb);
+    }
+    let ez_slab_len = nx * ny;
+    for (k, ((slab, ca), cb)) in g
+        .ez
+        .chunks_mut(ez_slab_len)
+        .zip(m.ca_z.chunks(ez_slab_len))
+        .zip(m.cb_z.chunks(ez_slab_len))
+        .enumerate()
+    {
+        ez_slab(&ctx, k, slab, ca, cb);
+    }
+}
+
+/// Parallel E driver (native): each component's k-slabs are
+/// independent (reads only H and the slab's own ca/cb, writes only
+/// its own slab), so rayon distributes them; per-cell arithmetic
+/// is unchanged.
+#[cfg(not(target_arch = "wasm32"))]
+fn update_e_parallel(g: &mut YeeGrid, m: &Materials) {
+    // Field-level borrows so the H slices in ctx coexist with the
+    // &mut E slabs below (disjoint fields).
+    let ctx = ECtx {
+        nx: g.nx,
+        ny: g.ny,
+        hx: &g.hx,
+        hy: &g.hy,
+        hz: &g.hz,
+        idxc: &g.idxc,
+        idyc: &g.idyc,
+        idzc: &g.idzc,
+    };
+    let (nx, ny) = (g.nx, g.ny);
+    let ex_slab_len = (nx + 1) * ny;
+    g.ex.par_chunks_mut(ex_slab_len)
+        .zip(m.ca_x.par_chunks(ex_slab_len))
+        .zip(m.cb_x.par_chunks(ex_slab_len))
+        .enumerate()
+        .for_each(|(k, ((slab, ca), cb))| ex_slab(&ctx, k, slab, ca, cb));
+    let ey_slab_len = nx * (ny + 1);
+    g.ey.par_chunks_mut(ey_slab_len)
+        .zip(m.ca_y.par_chunks(ey_slab_len))
+        .zip(m.cb_y.par_chunks(ey_slab_len))
+        .enumerate()
+        .for_each(|(k, ((slab, ca), cb))| ey_slab(&ctx, k, slab, ca, cb));
+    let ez_slab_len = nx * ny;
+    g.ez.par_chunks_mut(ez_slab_len)
+        .zip(m.ca_z.par_chunks(ez_slab_len))
+        .zip(m.cb_z.par_chunks(ez_slab_len))
+        .enumerate()
+        .for_each(|(k, ((slab, ca), cb))| ez_slab(&ctx, k, slab, ca, cb));
+}
+
+/// ADE-form E update (serial; the non-ADE path uses the slab
+/// kernels above). Only instantiated with `ADE = true`.
 fn update_e_impl<const ADE: bool>(g: &mut YeeGrid, m: &Materials, ade: &mut Option<&mut AdeCpml>) {
     let (nx, ny, nz) = (g.nx, g.ny, g.nz);
     // x/y-derivatives difference adjacent H PLANES (xb[i-1], xb[i]),
@@ -579,31 +956,52 @@ fn update_e_impl<const ADE: bool>(g: &mut YeeGrid, m: &Materials, ade: &mut Opti
     }
 }
 
+/// Zero the E samples on PEC cells. Rayon-parallel natively
+/// (unless `FDTD_SERIAL` forces serial); plain sequential on
+/// wasm32 (single-threaded slice-1 build — no
+/// wasm-bindgen-rayon/atomics pool, and rayon is not linked there).
+/// Per-cell independent, so either schedule is bit-identical.
 pub fn apply_pec(g: &mut YeeGrid, m: &Materials) {
-    g.ex
-        .par_iter_mut()
-        .zip(m.pec_x.par_iter())
-        .for_each(|(e, &p)| {
-            if p != 0 {
-                *e = 0.0;
-            }
-        });
-    g.ey
-        .par_iter_mut()
-        .zip(m.pec_y.par_iter())
-        .for_each(|(e, &p)| {
-            if p != 0 {
-                *e = 0.0;
-            }
-        });
-    g.ez
-        .par_iter_mut()
-        .zip(m.pec_z.par_iter())
-        .for_each(|(e, &p)| {
-            if p != 0 {
-                *e = 0.0;
-            }
-        });
+    #[cfg(not(target_arch = "wasm32"))]
+    if !serial_forced() {
+        g.ex.par_iter_mut()
+            .zip(m.pec_x.par_iter())
+            .for_each(|(e, &p)| {
+                if p != 0 {
+                    *e = 0.0;
+                }
+            });
+        g.ey.par_iter_mut()
+            .zip(m.pec_y.par_iter())
+            .for_each(|(e, &p)| {
+                if p != 0 {
+                    *e = 0.0;
+                }
+            });
+        g.ez.par_iter_mut()
+            .zip(m.pec_z.par_iter())
+            .for_each(|(e, &p)| {
+                if p != 0 {
+                    *e = 0.0;
+                }
+            });
+        return;
+    }
+    for (e, &p) in g.ex.iter_mut().zip(m.pec_x.iter()) {
+        if p != 0 {
+            *e = 0.0;
+        }
+    }
+    for (e, &p) in g.ey.iter_mut().zip(m.pec_y.iter()) {
+        if p != 0 {
+            *e = 0.0;
+        }
+    }
+    for (e, &p) in g.ez.iter_mut().zip(m.pec_z.iter()) {
+        if p != 0 {
+            *e = 0.0;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -773,5 +1171,98 @@ mod tests {
             spread > 1e-9,
             "Norton control should break span uniformity, Ez={ezs:?}"
         );
+    }
+    /// Parallel k-slab drivers must reproduce the serial drivers
+    /// bit-for-bit: same per-cell arithmetic, only the slab
+    /// schedule differs. Graded mesh (spacing tables vary per
+    /// index), perturbed ca/cb, PEC masks, and deterministic
+    /// pseudo-random fields including every boundary/fringe cell;
+    /// several H/E/PEC rounds so slab-boundary reads (k±1 planes)
+    /// feed back. Odd and degenerate dimensions included.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn parallel_matches_serial_bit_exact() {
+        fn axis(n: usize, seed: u32) -> (Vec<f32>, Vec<f32>) {
+            // Cell sizes 0.7–1.3 mm, boundaries by cumulative sum.
+            let mut state = seed;
+            let mut dc = Vec::with_capacity(n);
+            for _ in 0..n {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                dc.push((0.7 + 0.6 * ((state >> 8) as f32 / 16_777_216.0)) * 1e-3);
+            }
+            let mut b = vec![0.0f32];
+            for &d in &dc {
+                b.push(b.last().unwrap() + d);
+            }
+            (b, dc)
+        }
+        fn make(nx: usize, ny: usize, nz: usize) -> (YeeGrid, Materials, f32) {
+            let (xb, dxc) = axis(nx, 11);
+            let (yb, dyc) = axis(ny, 22);
+            let (zb, dzc) = axis(nz, 33);
+            let mut g = YeeGrid::new_graded_xyz(nx, ny, xb, dxc, yb, dyc, zb, dzc);
+            let dt = g.courant_dt(0.5);
+            let mut mat = Materials::vacuum(nx, ny, nz, dt);
+            let mut state = 0x1234_5678u32;
+            let mut next = move || {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 8) as f32 / 16_777_216.0 // [0, 1)
+            };
+            for arr in [&mut g.ex, &mut g.ey, &mut g.ez] {
+                for v in arr.iter_mut() {
+                    *v = next() * 2.0 - 1.0;
+                }
+            }
+            for arr in [&mut g.hx, &mut g.hy, &mut g.hz] {
+                for v in arr.iter_mut() {
+                    *v = (next() * 2.0 - 1.0) * 2.6e-3;
+                }
+            }
+            for arr in [&mut mat.ca_x, &mut mat.ca_y, &mut mat.ca_z] {
+                for v in arr.iter_mut() {
+                    *v = 0.95 + 0.05 * next();
+                }
+            }
+            for arr in [&mut mat.cb_x, &mut mat.cb_y, &mut mat.cb_z] {
+                for v in arr.iter_mut() {
+                    *v *= 0.3 + 0.7 * next();
+                }
+            }
+            for arr in [&mut mat.pec_x, &mut mat.pec_y, &mut mat.pec_z] {
+                for (idx, v) in arr.iter_mut().enumerate() {
+                    *v = u8::from(idx % 7 == 3);
+                }
+            }
+            (g, mat, dt)
+        }
+        for (nx, ny, nz) in [(37, 29, 23), (16, 16, 16), (3, 2, 1), (5, 1, 4), (1, 1, 1)] {
+            let (mut gs, ms, dt) = make(nx, ny, nz);
+            let (mut gp, mp, _) = make(nx, ny, nz);
+            for _ in 0..12 {
+                update_h_serial(&mut gs, dt);
+                update_e_serial(&mut gs, &ms);
+                apply_pec(&mut gs, &ms);
+                update_h_parallel(&mut gp, dt);
+                update_e_parallel(&mut gp, &mp);
+                apply_pec(&mut gp, &mp);
+            }
+            for (name, a, b) in [
+                ("ex", &gs.ex, &gp.ex),
+                ("ey", &gs.ey, &gp.ey),
+                ("ez", &gs.ez, &gp.ez),
+                ("hx", &gs.hx, &gp.hx),
+                ("hy", &gs.hy, &gp.hy),
+                ("hz", &gs.hz, &gp.hz),
+            ] {
+                assert_eq!(a.len(), b.len(), "{name} len");
+                for (idx, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+                    assert_eq!(
+                        x.to_bits(),
+                        y.to_bits(),
+                        "{name}[{idx}] differs at {nx}x{ny}x{nz}: serial {x} vs parallel {y}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -1,6 +1,5 @@
 import { buildFEMMesh, FEM_ATTR_PORT_NEGATIVE, FEM_ATTR_PORT_POSITIVE } from "../mesh";
 import { adaptFEMFrequencyData, buildFEMCoaxRunConfig, buildFEMFrequencies, HCURL_CAPABILITIES, identifyFEMResonance, selectFEMPort, type FEMPointStatus, type FEMSimulationRequest, type FEMSimulationResult } from "../fem";
-import { solveFEMPoint, type FEMSolverInput } from "../fem-solver";
 import type { HcurlMtPackage, HcurlSolverModule } from "./hcurl-module";
 import { HCURL_ABI_VERSION, packHcurlPointRequest, unpackHcurlFarFieldBlob, unpackHcurlPointResponse } from "./hcurl-abi";
 
@@ -131,8 +130,8 @@ type NativeLoadResult =
 
 /**
  * Prefer the threaded Rust H(curl) module, fall back to the classic
- * single-threaded module. The TypeScript reference solver remains the final
- * fallback when neither native module loads.
+ * single-threaded module. If neither loads, the solve fails with a clear
+ * error (the TypeScript reference solver was retired 2026-12-16).
  */
 async function loadNativeModule(): Promise<NativeLoadResult> {
   let threadedError: unknown = null;
@@ -184,18 +183,18 @@ async function solve(
   onProgress(0, frequencies.length, "loading-native");
 
   // Prefer the threaded native Rust H(curl) module, then the classic
-  // single-threaded one; otherwise fall back to the TypeScript H(curl)
-  // reference solver so FEM keeps working.
-  let module: HcurlSolverModule | null = null;
-  let nativeError: string | null = null;
-  let threadCount: number | null = null;
+  // single-threaded one. There is no TypeScript fallback: if neither WASM
+  // module loads, fail loudly rather than silently solving with a
+  // divergent second implementation.
   const nativeLoad = await loadNativeModule();
-  if (nativeLoad.module) {
-    module = nativeLoad.module;
-    threadCount = nativeLoad.module.threadCount;
-  } else {
-    nativeError = nativeLoad.error;
+  if (!nativeLoad.module) {
+    throw new Error(
+      `Native H(curl) solver failed to load (${nativeLoad.error}). ` +
+      "FEM requires the Rust H(curl) WASM module; check that the wasm artifacts are deployed and the page is cross-origin isolated (COOP/COEP).",
+    );
   }
+  const module = nativeLoad.module;
+  const threadCount = module.threadCount;
 
   const toPoint = (
     frequencyMhz: number,
@@ -222,203 +221,115 @@ async function solve(
   let gainData: FEMSimulationResult["gain_data"];
   let capabilities: FEMSimulationResult["capabilities"];
   const warnings = [...mesh.warnings];
-  if (module) {
-    // Port attributes follow the positive-then-negative facet ordering.
-    const portAttr = new Uint32Array(mesh.portPositiveFacets.length + mesh.portNegativeFacets.length);
-    portAttr.fill(FEM_ATTR_PORT_POSITIVE, 0, mesh.portPositiveFacets.length);
-    portAttr.fill(FEM_ATTR_PORT_NEGATIVE, mesh.portPositiveFacets.length);
-    const ffEnabled = request.far_field?.enabled ?? true;
-    const solved = frequencies.map((frequencyMhz, pointIndex) => {
-      const packed = packHcurlPointRequest({
-        frequencyHz: frequencyMhz * 1_000_000,
-        vertices: mesh.vertices,
-        tets: mesh.tetrahedra,
-        tetRegion: mesh.tetRegions,
-        boundaryFacets: mesh.boundaryFacets,
-        boundaryAttr: mesh.boundaryAttributes,
-        portPosFacets: mesh.portPositiveFacets,
-        portNegFacets: mesh.portNegativeFacets,
-        portAttr,
-        materialTable: mesh.materialTable,
-        metadataJson: JSON.stringify({
-          mesh_artifact_version: mesh.version,
-          model_ir_version: request.model_ir.version,
-          reference_impedance_ohms: request.reference_impedance_ohms,
-          points_total: frequencies.length,
-          point_index: pointIndex,
-          solver_formulation: "hcurl_nedelec_first_order",
-          absorbing_boundary: "silver_muller_first_order",
-          krylov_tolerance: 1e-7,
-          far_field: ffEnabled
-            ? {
-              theta_step_deg: request.far_field?.theta_step_deg ?? 5,
-              phi_step_deg: request.far_field?.phi_step_deg ?? 5,
-            }
-            : undefined,
-          // Coax wave port (native coax.rs path): coax_port + exclude_boxes.
-          ...(coaxConfig ? coaxConfig.metadata : {}),
-          abi_version: HCURL_ABI_VERSION,
-        }),
-      });
-      // Announce the point BEFORE solving it: a long first point otherwise
-      // leaves the card on the stale "Loading solver…" label for its whole
-      // duration (the reported references Run hang).
-      onProgress(pointIndex, frequencies.length, "solving");
-      const rsp = invokePoint(module as HcurlSolverModule, packed);
-      onProgress(pointIndex + 1, frequencies.length, "solving");
-      let farField: ReturnType<typeof unpackHcurlFarFieldBlob> | null = null;
-      if (rsp.fieldBlob) {
-        try {
-          farField = unpackHcurlFarFieldBlob(rsp.fieldBlob);
-        } catch (error) {
-          warnings.push(
-            `Point ${frequencyMhz} MHz: native far-field blob failed to decode (${error instanceof Error ? error.message : String(error)}); gain unavailable for this point.`,
-          );
-        }
+  // Port attributes follow the positive-then-negative facet ordering.
+  const portAttr = new Uint32Array(mesh.portPositiveFacets.length + mesh.portNegativeFacets.length);
+  portAttr.fill(FEM_ATTR_PORT_POSITIVE, 0, mesh.portPositiveFacets.length);
+  portAttr.fill(FEM_ATTR_PORT_NEGATIVE, mesh.portPositiveFacets.length);
+  const ffEnabled = request.far_field?.enabled ?? true;
+  const solved = frequencies.map((frequencyMhz, pointIndex) => {
+    const packed = packHcurlPointRequest({
+      frequencyHz: frequencyMhz * 1_000_000,
+      vertices: mesh.vertices,
+      tets: mesh.tetrahedra,
+      tetRegion: mesh.tetRegions,
+      boundaryFacets: mesh.boundaryFacets,
+      boundaryAttr: mesh.boundaryAttributes,
+      portPosFacets: mesh.portPositiveFacets,
+      portNegFacets: mesh.portNegativeFacets,
+      portAttr,
+      materialTable: mesh.materialTable,
+      metadataJson: JSON.stringify({
+        mesh_artifact_version: mesh.version,
+        model_ir_version: request.model_ir.version,
+        reference_impedance_ohms: request.reference_impedance_ohms,
+        points_total: frequencies.length,
+        point_index: pointIndex,
+        solver_formulation: "hcurl_nedelec_first_order",
+        absorbing_boundary: "silver_muller_first_order",
+        krylov_tolerance: 1e-7,
+        far_field: ffEnabled
+          ? {
+            theta_step_deg: request.far_field?.theta_step_deg ?? 5,
+            phi_step_deg: request.far_field?.phi_step_deg ?? 5,
+          }
+          : undefined,
+        // Coax wave port (native coax.rs path): coax_port + exclude_boxes.
+        ...(coaxConfig ? coaxConfig.metadata : {}),
+        abi_version: HCURL_ABI_VERSION,
+      }),
+    });
+    // Announce the point BEFORE solving it: a long first point otherwise
+    // leaves the card on the stale "Loading solver…" label for its whole
+    // duration (the reported references Run hang).
+    onProgress(pointIndex, frequencies.length, "solving");
+    const rsp = invokePoint(module, packed);
+    onProgress(pointIndex + 1, frequencies.length, "solving");
+    let farField: ReturnType<typeof unpackHcurlFarFieldBlob> | null = null;
+    if (rsp.fieldBlob) {
+      try {
+        farField = unpackHcurlFarFieldBlob(rsp.fieldBlob);
+      } catch (error) {
+        warnings.push(
+          `Point ${frequencyMhz} MHz: native far-field blob failed to decode (${error instanceof Error ? error.message : String(error)}); gain unavailable for this point.`,
+        );
       }
-      return {
-        point: toPoint(
-          frequencyMhz,
-          rsp.pointStatus,
-          rsp.pointMessage,
-          rsp.zinRealOhms,
-          rsp.zinImagOhms,
-          rsp.s11Real,
-          rsp.s11Imag,
-        ),
-        farField,
+    }
+    return {
+      point: toPoint(
         frequencyMhz,
-      };
-    });
-    points = solved.map((s) => s.point);
-    const patterns = solved.flatMap((s) => {
-      const ff = s.farField;
-      if (!ff || s.point.point_status !== "ok") return [];
-      return [{
-        frequency_mhz: s.frequencyMhz,
-        point_status: s.point.point_status,
-        theta_deg: [...ff.thetaDeg],
-        phi_deg: [...ff.phiDeg],
-        gain_dbi: ff.gainDbi.map((row) => [...row]),
-        directivity_dbi: ff.directivityDbi.map((row) => [...row]),
-        max_gain_dbi: ff.maxGainDbi,
-        max_gain_theta_deg: ff.maxGainThetaDeg,
-        max_gain_phi_deg: ff.maxGainPhiDeg,
-        max_directivity_dbi: ff.maxDirectivityDbi,
-        radiated_power_w: ff.radiatedPowerW,
-        accepted_power_w: ff.acceptedPowerW,
-        radiation_efficiency: ff.radiationEfficiency,
-      }];
-    });
-    engine = "hcurl-wasm";
-    gainData = patterns.length > 0
-      ? {
-        available: true,
-        points: patterns.map((p) => ({
-          frequency_mhz: p.frequency_mhz,
-          point_status: p.point_status,
-          gain_dbi: p.max_gain_dbi,
-          theta_deg: p.max_gain_theta_deg,
-          phi_deg: p.max_gain_phi_deg,
-        })),
-        patterns,
-      }
-      : {
-        available: false,
-        message: "Far-field computation was disabled or did not produce a pattern for this run.",
-      };
-    capabilities = {
-      ...HCURL_CAPABILITIES,
-      far_field: patterns.length > 0,
-      gain: patterns.length > 0,
+        rsp.pointStatus,
+        rsp.pointMessage,
+        rsp.zinRealOhms,
+        rsp.zinImagOhms,
+        rsp.s11Real,
+        rsp.s11Imag,
+      ),
+      farField,
+      frequencyMhz,
     };
-  } else {
-    // TypeScript H(curl) fallback: same mesh, same port, one point at a time.
-    warnings.push(
-      `Native H(curl) solver unavailable (${nativeError ?? "unknown load failure"}); ` +
-      "used the TypeScript H(curl) reference solver instead.",
-    );
-    const solverInputBase: Omit<FEMSolverInput, "frequencyHz" | "farField"> = {
-      mesh,
-      referenceImpedanceOhms: request.reference_impedance_ohms,
-      portPositive: [port.positive[0] ?? 0, port.positive[1] ?? 0, port.positive[2] ?? 0],
-      portNegative: [port.negative[0] ?? 0, port.negative[1] ?? 0, port.negative[2] ?? 0],
-      // Coax wave port for the TypeScript fallback (fem-coax.ts path).
-      ...(coaxConfig ? { coaxPort: coaxConfig.solver.coaxPort, excludeBoxes: coaxConfig.solver.excludeBoxes } : {}),
+  });
+  points = solved.map((s) => s.point);
+  const patterns = solved.flatMap((s) => {
+    const ff = s.farField;
+    if (!ff || s.point.point_status !== "ok") return [];
+    return [{
+      frequency_mhz: s.frequencyMhz,
+      point_status: s.point.point_status,
+      theta_deg: [...ff.thetaDeg],
+      phi_deg: [...ff.phiDeg],
+      gain_dbi: ff.gainDbi.map((row) => [...row]),
+      directivity_dbi: ff.directivityDbi.map((row) => [...row]),
+      max_gain_dbi: ff.maxGainDbi,
+      max_gain_theta_deg: ff.maxGainThetaDeg,
+      max_gain_phi_deg: ff.maxGainPhiDeg,
+      max_directivity_dbi: ff.maxDirectivityDbi,
+      radiated_power_w: ff.radiatedPowerW,
+      accepted_power_w: ff.acceptedPowerW,
+      radiation_efficiency: ff.radiationEfficiency,
+    }];
+  });
+  engine = "hcurl-wasm";
+  gainData = patterns.length > 0
+    ? {
+      available: true,
+      points: patterns.map((p) => ({
+        frequency_mhz: p.frequency_mhz,
+        point_status: p.point_status,
+        gain_dbi: p.max_gain_dbi,
+        theta_deg: p.max_gain_theta_deg,
+        phi_deg: p.max_gain_phi_deg,
+      })),
+      patterns,
+    }
+    : {
+      available: false,
+      message: "Far-field computation was disabled or did not produce a pattern for this run.",
     };
-    const ffEnabled = request.far_field?.enabled ?? true;
-    const ffOptions = ffEnabled
-      ? {
-        thetaStepDeg: request.far_field?.theta_step_deg,
-        phiStepDeg: request.far_field?.phi_step_deg,
-      }
-      : undefined;
-    const solved = frequencies.map((frequencyMhz, pointIndex) => {
-      // Same pre-solve announcement as the native path (see above).
-      onProgress(pointIndex, frequencies.length, "solving");
-      const result = solveFEMPoint({
-        ...solverInputBase,
-        frequencyHz: frequencyMhz * 1_000_000,
-        ...(ffOptions ? { farField: ffOptions } : {}),
-      });
-      onProgress(pointIndex + 1, frequencies.length, "solving");
-      return {
-        point: toPoint(
-          frequencyMhz,
-          result.status,
-          result.message,
-          result.impedanceOhms?.re ?? null,
-          result.impedanceOhms?.im ?? null,
-          result.s11?.re ?? null,
-          result.s11?.im ?? null,
-        ),
-        farField: result.farField,
-        frequencyMhz,
-      };
-    });
-    points = solved.map((s) => s.point);
-    const patterns = solved.flatMap((s) => {
-      const ff = s.farField;
-      if (!ff) return [];
-      return [{
-        frequency_mhz: s.frequencyMhz,
-        point_status: s.point.point_status,
-        theta_deg: [...ff.thetaDeg],
-        phi_deg: [...ff.phiDeg],
-        gain_dbi: ff.gainDbi.map((row) => [...row]),
-        directivity_dbi: ff.directivityDbi.map((row) => [...row]),
-        max_gain_dbi: ff.maxGainDbi,
-        max_gain_theta_deg: ff.maxGainThetaDeg,
-        max_gain_phi_deg: ff.maxGainPhiDeg,
-        max_directivity_dbi: ff.maxDirectivityDbi,
-        radiated_power_w: ff.radiatedPowerW,
-        accepted_power_w: ff.acceptedPowerW,
-        radiation_efficiency: ff.radiationEfficiency,
-      }];
-    });
-    gainData = patterns.length > 0
-      ? {
-        available: true,
-        points: patterns.map((p) => ({
-          frequency_mhz: p.frequency_mhz,
-          point_status: p.point_status,
-          gain_dbi: p.max_gain_dbi,
-          theta_deg: p.max_gain_theta_deg,
-          phi_deg: p.max_gain_phi_deg,
-        })),
-        patterns,
-      }
-      : {
-        available: false,
-        message: "Far-field computation was disabled or did not produce a pattern for this run.",
-      };
-    capabilities = {
-      ...HCURL_CAPABILITIES,
-      far_field: patterns.length > 0,
-      gain: patterns.length > 0,
-    };
-    engine = "fem-typescript";
-  }
+  capabilities = {
+    ...HCURL_CAPABILITIES,
+    far_field: patterns.length > 0,
+    gain: patterns.length > 0,
+  };
 
   const frequencyData = adaptFEMFrequencyData(points);
   const resonance = identifyFEMResonance(frequencyData);
@@ -427,9 +338,7 @@ async function solve(
     simulation_id: `hcurl-${Date.now().toString(36)}`,
     engine,
     computed_in_ms: Math.round(performance.now() - startedAt),
-    // Rayon worker thread count for native solves; absent for the
-    // TypeScript fallback.
-    ...(threadCount !== null ? { threads: threadCount } : {}),
+    threads: threadCount,
     mesh: {
       ...mesh.statistics,
       warnings: [...mesh.warnings],
@@ -464,8 +373,8 @@ self.onmessage = async (event: MessageEvent<FEMWorkerMessage>) => {
       id: message.id,
       generation: message.generation,
       message: text,
-      stage: text.includes("fetch hcurl_solver") || text.includes("createHcurlSolver") || text.includes("missing _hcurl_solver") ? "loading-native" : (text.includes("boundary/port") ? "assembly" : "meshing"),
-      code: text.includes("fetch hcurl_solver") || text.includes("createHcurlSolver") || text.includes("missing _hcurl_solver") ? "unsupported_solver_abi" : "invalid_mesh",
+      stage: text.includes("Native H(curl) solver failed to load") || text.includes("fetch hcurl_solver") ? "loading-native" : (text.includes("boundary/port") ? "assembly" : "meshing"),
+      code: text.includes("Native H(curl) solver failed to load") || text.includes("fetch hcurl_solver") ? "unsupported_solver_abi" : "invalid_mesh",
     } satisfies FEMWorkerError);
   }
 };

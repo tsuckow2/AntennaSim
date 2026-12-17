@@ -1085,6 +1085,14 @@ pub fn patch_grid_default(name: &str) -> YeeGrid {
     )
 }
 
+/// Production default blend mode (see `substrate_fill`): 2 =
+/// harmonic transverse. Decided 2026-12-12; the WebGPU bench made
+/// absent `blendMode` mean 2 in v6.54 (2026-12-15), explicit values
+/// including 0 respected. The no-blend entry points below
+/// (`build_snyder`, `build_snyder_wire`, `build_patch_wire`) use
+/// this so the Rust and bench defaults agree.
+pub const DEFAULT_BLEND_MODE: u8 = 2;
+
 /// Sub-cell material blending (openEMS-style quarter-cell probing,
 /// reimplemented from first principles — see the openEMS docs note
 /// `fdtd-rework/openems-algorithms-docs.md` §2.3; no GPL source read).
@@ -1111,7 +1119,7 @@ pub fn patch_grid_default(name: &str) -> YeeGrid {
 /// ground/patch Ex/Ey planes.
 ///
 /// Returns (eps_eff, sigma_eff). `blend_mode` selects the combination
-/// rule (0 = production: arithmetic mean over the total fill fraction
+/// rule (0 = arithmetic mean over the total fill fraction
 /// f = f_trans·f_along). Mode 1 (harmonic along-edge): the edge's
 /// length segments are in series, so the along-edge combination is
 /// harmonic — 1/eps = f_along/eps_in + (1−f_along), with eps_in the
@@ -1225,15 +1233,16 @@ fn substrate_fill(
 
 /// Voxelize the Snyder patch into `mat` (production construction):
 /// PEC post + Norton gap port over a volumetric ground. Returns the
-/// feed descriptor and no thin wire. Blend mode 0 (arithmetic).
+/// feed descriptor and no thin wire. Blend mode
+/// `DEFAULT_BLEND_MODE` (2, harmonic transverse).
 pub fn build_snyder(g: &YeeGrid, mat: &mut Materials, dt: f32) -> (Feed, Option<ThinWire>) {
-    let (feed, _) = build_patch(g, mat, dt, &snyder_spec(), true, 0, 1);
+    let (feed, _) = build_patch(g, mat, dt, &snyder_spec(), true, DEFAULT_BLEND_MODE, 1);
     (feed, None)
 }
 
 /// `build_snyder` with an explicit blend mode (see `substrate_fill`):
-/// 0 = arithmetic (production), 1 = harmonic along-edge,
-/// 2 = harmonic transverse.
+/// 0 = arithmetic, 1 = harmonic along-edge,
+/// 2 = harmonic transverse (production default).
 pub fn build_snyder_blend(
     g: &YeeGrid,
     mat: &mut Materials,
@@ -1246,9 +1255,9 @@ pub fn build_snyder_blend(
 
 /// The original thin-wire construction: Holland/Simpson filament over
 /// the zero-thickness sheet ground. Retained for comparison studies.
-/// Blend mode 0 (arithmetic).
+/// Blend mode `DEFAULT_BLEND_MODE` (2, harmonic transverse).
 pub fn build_snyder_wire(g: &YeeGrid, mat: &mut Materials, dt: f32) -> (Feed, ThinWire) {
-    let (feed, wire) = build_patch(g, mat, dt, &snyder_spec(), false, 0, 1);
+    let (feed, wire) = build_patch(g, mat, dt, &snyder_spec(), false, DEFAULT_BLEND_MODE, 1);
     (feed, wire.expect("wire construction returns a wire"))
 }
 
@@ -1266,7 +1275,7 @@ pub fn build_snyder_wire_blend(
 
 /// Voxelize an arbitrary frozen patch `spec` into `mat`
 /// (production construction): PEC post + Norton gap port over a
-/// volumetric ground. Blend mode 0 (arithmetic).
+/// volumetric ground, with an explicit blend mode.
 pub fn build_patch_blend(
     g: &YeeGrid,
     mat: &mut Materials,
@@ -1308,14 +1317,14 @@ pub fn build_patch_blend_post(
 
 /// The thin-wire construction for an arbitrary patch spec:
 /// Holland/Simpson filament over the zero-thickness sheet ground.
-/// Blend mode 0 (arithmetic).
+/// Blend mode `DEFAULT_BLEND_MODE` (2, harmonic transverse).
 pub fn build_patch_wire(
     g: &YeeGrid,
     mat: &mut Materials,
     dt: f32,
     spec: &PatchSpec,
 ) -> (Feed, ThinWire) {
-    let (feed, wire) = build_patch(g, mat, dt, spec, false, 0, 1);
+    let (feed, wire) = build_patch(g, mat, dt, spec, false, DEFAULT_BLEND_MODE, 1);
     (feed, wire.expect("wire construction returns a wire"))
 }
 
@@ -1730,12 +1739,15 @@ mod tests {
     /// `snyder_grid_default()` (keep-out N=24, see
     /// `default_snyder_is_keepout24`) as of 2026-11-11, and is
     /// retained here as the comparison / regression reference.
+    /// Blend mode pinned to explicit 0 (arithmetic): these checksums
+    /// predate the blend-2 production default (2026-12-15 bench
+    /// v6.54; Rust mirror 2026-12-16).
     #[test]
     fn uniform_snyder_matches_reference_checksums() {
         let g = snyder_grid();
         let dt = g.courant_dt(0.1);
         let mut mat = Materials::vacuum(NX, NY, NZ, dt);
-        let (feed, wire) = build_snyder(&g, &mut mat, dt);
+        let (feed, wire) = build_snyder_blend(&g, &mut mat, dt, 0);
         assert!(wire.is_none());
         assert_eq!((feed.src_i, feed.src_j, feed.src_k), (102, 115, 32));
         let (ca_x, cb_z, pec_x, pec_y, pec_z) = sums(&mat);
@@ -1755,7 +1767,10 @@ mod tests {
     /// 79498/79498/129291. The old uniform production numbers
     /// (232×232×61, src (102,115,32), pec 45744/45612/83242) are
     /// SUPERSEDED — see `uniform_snyder_matches_reference_checksums`,
-    /// which now pins the historical baseline only.
+    /// which now pins the historical baseline only. ca/cb pins are
+    /// blend-2 (`DEFAULT_BLEND_MODE`, production default since bench
+    /// v6.54 2026-12-15, Rust mirror 2026-12-16; blend-0 pins were
+    /// ca_x 6.352876e6 / cb_z 2.410778e4).
     #[test]
     fn default_snyder_is_keepout24() {
         let g = snyder_grid_default();
@@ -1768,19 +1783,66 @@ mod tests {
         assert_eq!((feed.src_i, feed.src_j, feed.src_k), (100, 140, 35));
         let (ca_x, cb_z, pec_x, pec_y, pec_z) = sums(&mat);
         assert_eq!((pec_x, pec_y, pec_z), (79498, 79498, 129291));
-        assert!((ca_x - 6.352876e6).abs() / 6.352876e6 < 1e-5, "ca_x {ca_x}");
-        assert!((cb_z - 2.410778e4).abs() / 2.410778e4 < 1e-5, "cb_z {cb_z}");
+        assert!((ca_x - 6.352875e6).abs() / 6.352875e6 < 1e-5, "ca_x {ca_x}");
+        assert!((cb_z - 2.410828e4).abs() / 2.410828e4 < 1e-5, "cb_z {cb_z}");
+    }
+
+    /// Blend-default parity (Rust mirror of bench v6.54, 2026-12-16):
+    /// the no-blend entry points must be bit-identical to explicit
+    /// blend mode 2 in every material array, and explicit mode 0
+    /// must actually differ (the default is not silently 0). This is
+    /// the Rust analogue of the bench Proof B (absent blendMode zin
+    /// md5 78d2020224b7 == explicit blendMode:2); blend enters only
+    /// through the material fill, so identical Materials imply
+    /// identical solver output.
+    #[test]
+    fn default_blend_is_explicit_mode_2_bit_identical() {
+        assert_eq!(DEFAULT_BLEND_MODE, 2);
+        let g = snyder_grid_default();
+        let dt = g.courant_dt(0.2);
+        let build = |mode: Option<u8>| {
+            let mut mat = Materials::vacuum(g.nx, g.ny, g.nz, dt);
+            match mode {
+                None => {
+                    build_snyder(&g, &mut mat, dt);
+                }
+                Some(m) => {
+                    build_snyder_blend(&g, &mut mat, dt, m);
+                }
+            }
+            mat
+        };
+        let (def, exp2, exp0) = (build(None), build(Some(2)), build(Some(0)));
+        assert_eq!(def.ca_x, exp2.ca_x);
+        assert_eq!(def.ca_y, exp2.ca_y);
+        assert_eq!(def.ca_z, exp2.ca_z);
+        assert_eq!(def.cb_x, exp2.cb_x);
+        assert_eq!(def.cb_y, exp2.cb_y);
+        assert_eq!(def.cb_z, exp2.cb_z);
+        assert_eq!(def.pec_x, exp2.pec_x);
+        assert_eq!(def.pec_y, exp2.pec_y);
+        assert_eq!(def.pec_z, exp2.pec_z);
+        assert_ne!(def.cb_z, exp0.cb_z, "explicit 0 must differ from default");
+        // Wire entry points carry the same default.
+        let mut mat_def = Materials::vacuum(g.nx, g.ny, g.nz, dt);
+        build_patch_wire(&g, &mut mat_def, dt, &snyder_spec());
+        let mut mat_2 = Materials::vacuum(g.nx, g.ny, g.nz, dt);
+        build_patch_wire_blend(&g, &mut mat_2, dt, &snyder_spec(), 2);
+        assert_eq!(mat_def.cb_z, mat_2.cb_z);
+        assert_eq!(mat_def.ca_x, mat_2.ca_x);
     }
 
     /// The wire variant keeps the sheet ground: no Ez PEC anywhere
     /// (the post's 10 cells + the thick ground's 83,232 are absent),
-    /// and the same substrate/sheets/feed as production.
+    /// and the same substrate/sheets/feed as the uniform reference.
+    /// Blend pinned to explicit 0 to match
+    /// `uniform_snyder_matches_reference_checksums`.
     #[test]
     fn wire_variant_keeps_sheet_ground() {
         let g = snyder_grid();
         let dt = g.courant_dt(0.1);
         let mut mat = Materials::vacuum(NX, NY, NZ, dt);
-        let (feed, wire) = build_snyder_wire(&g, &mut mat, dt);
+        let (feed, wire) = build_snyder_wire_blend(&g, &mut mat, dt, 0);
         assert_eq!((feed.src_i, feed.src_j, feed.src_k), (102, 115, 32));
         assert_eq!(wire.n_segments, 2);
         let (ca_x, cb_z, pec_x, pec_y, pec_z) = sums(&mat);
@@ -1813,10 +1875,10 @@ mod tests {
         let (ca_x, cb_z, pec_x, pec_y, pec_z) = sums(&mat);
         assert_eq!((pec_x, pec_y, pec_z), (79498, 79498, 0));
         // ca/cb identical to the production post variant
-        // (`default_snyder_is_keepout24`): the wire changes only the
-        // pec_z mask, never the material fill.
-        assert!((ca_x - 6.352876e6).abs() / 6.352876e6 < 1e-5, "ca_x {ca_x}");
-        assert!((cb_z - 2.410778e4).abs() / 2.410778e4 < 1e-5, "cb_z {cb_z}");
+        // (`default_snyder_is_keepout24`, blend-2 default): the wire
+        // changes only the pec_z mask, never the material fill.
+        assert!((ca_x - 6.352875e6).abs() / 6.352875e6 < 1e-5, "ca_x {ca_x}");
+        assert!((cb_z - 2.410828e4).abs() / 2.410828e4 < 1e-5, "cb_z {cb_z}");
         // Reference values for the WebGPU params packing (printed
         // for the node verification; asserted only loosely here —
         // the exact f32 comparison happens in verify_wire.js).

@@ -8,6 +8,7 @@
 use fdtd::cpml::Cpml;
 use fdtd::geometry::{
     build_patch_blend_post, build_snyder_wire_blend, patch_grid_default, patch_spec,
+    DEFAULT_BLEND_MODE,
     snyder_ez_footprint, snyder_grid, snyder_grid_default, snyder_grid_graded,
     snyder_grid_graded_xy, snyder_z_planes,
 };
@@ -121,14 +122,16 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0.1);
     // Blend mode for the substrate sub-cell averaging (see
-    // geometry.rs `substrate_fill`): 0 = arithmetic (production),
-    // 1 = harmonic along-edge, 2 = harmonic transverse,
-    // 3 = pure cell-centre assignment (averaging-swap control).
-    // Default 0.
+    // geometry.rs `substrate_fill`): 0 = arithmetic,
+    // 1 = harmonic along-edge, 2 = harmonic transverse
+    // (production default), 3 = pure cell-centre assignment
+    // (averaging-swap control). Absent env var means
+    // DEFAULT_BLEND_MODE, mirroring the bench's absent blendMode;
+    // an explicit value including 0 is respected.
     let blend_mode: u8 = std::env::var("SNYDER_BLEND_MODE")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+        .unwrap_or(DEFAULT_BLEND_MODE);
     let dt = grid.courant_dt(cfl);
     println!("dt: {dt:.6e}");
     let mut mat = Materials::vacuum(grid.nx, grid.ny, grid.nz, dt);

@@ -483,7 +483,15 @@ impl Session {
 
     /// DFT the recorded (V, I) series and summarize. Callable at any
     /// point (a partial run yields a partial-record response with
-    /// `steps` = steps actually run); idempotent.
+    /// `steps` = steps actually run); idempotent. This is also the
+    /// live-snapshot path: `&self` only, it neither consumes nor
+    /// perturbs the session, so a host may snapshot at chunk
+    /// boundaries (provisional result, `tail_ratio` shows how far
+    /// the ringdown has decayed) and keep stepping — the final
+    /// response is bit-identical to an uninterrupted run's. Cost is
+    /// O(n_freq · steps_done) for the DFT plus the summary scan;
+    /// for the Snyder preset (61 points, 30k steps) that is ~1.8M
+    /// multiply-adds, negligible next to a stepping chunk.
     pub fn finish(&self) -> Response {
         let (vf, cf) = self.sim.probe.dft();
         let mut points = Vec::with_capacity(self.freqs_mhz.len());
@@ -1173,6 +1181,99 @@ mod tests {
         assert_eq!(resp.tail_ratio.to_bits(), cpu_resp.tail_ratio.to_bits());
         assert_eq!(resp.resonant_frequency_mhz, cpu_resp.resonant_frequency_mhz);
         assert_eq!(resp.bandwidth_mhz, cpu_resp.bandwidth_mhz);
+    }
+
+    fn assert_response_bits_equal(a: &Response, b: &Response) {
+        assert_eq!(a.engine, b.engine);
+        assert_eq!(a.steps, b.steps);
+        assert_eq!(a.cells, b.cells);
+        assert_eq!(a.dt_s.to_bits(), b.dt_s.to_bits());
+        assert_eq!(a.s11min_db.to_bits(), b.s11min_db.to_bits());
+        assert_eq!(a.tail_ratio.to_bits(), b.tail_ratio.to_bits());
+        assert_eq!(a.resonant_frequency_mhz, b.resonant_frequency_mhz);
+        assert_eq!(a.rin_ohms, b.rin_ohms);
+        assert_eq!(a.bandwidth_mhz, b.bandwidth_mhz);
+        assert_eq!(a.points.len(), b.points.len());
+        for (x, y) in a.points.iter().zip(b.points.iter()) {
+            assert_eq!(x.frequency_mhz.to_bits(), y.frequency_mhz.to_bits());
+            assert_eq!(
+                x.impedance_real_ohms.to_bits(),
+                y.impedance_real_ohms.to_bits()
+            );
+            assert_eq!(
+                x.impedance_imag_ohms.to_bits(),
+                y.impedance_imag_ohms.to_bits()
+            );
+            assert_eq!(x.s11_db.to_bits(), y.s11_db.to_bits());
+        }
+    }
+
+    #[test]
+    fn snapshot_mid_run_does_not_perturb_final() {
+        // Live snapshots (finish() at chunk boundaries) must leave
+        // the run untouched: the final response is bit-identical to
+        // an uninterrupted run's.
+        let mut snapped = Session::new(&snyder_request(60)).expect("session");
+        assert_eq!(snapped.step_chunk(20), (20, 60));
+        let snap20 = snapped.finish();
+        assert_eq!(snap20.engine, "fdtd-wasm");
+        assert_eq!(snap20.steps, 20);
+        assert_eq!(snap20.points.len(), 13);
+        assert!((0.0..=1.0).contains(&snap20.tail_ratio));
+        for p in &snap20.points {
+            assert!(p.impedance_real_ohms.is_finite());
+            assert!(p.impedance_imag_ohms.is_finite());
+            assert!(p.s11_db.is_finite());
+        }
+        // Idempotent: a second snapshot at the same point is the
+        // same response bit-for-bit.
+        assert_response_bits_equal(&snap20, &snapped.finish());
+
+        assert_eq!(snapped.step_chunk(20), (40, 60));
+        let snap40 = snapped.finish();
+        assert_eq!(snap40.steps, 40);
+        assert_eq!(snapped.step_chunk(20), (60, 60));
+        let snapped_final = snapped.finish();
+        assert_eq!(snapped_final.steps, 60);
+        drop(snapped);
+
+        let mut plain = Session::new(&snyder_request(60)).expect("session");
+        assert_eq!(plain.step_chunk(60), (60, 60));
+        assert_response_bits_equal(&snapped_final, &plain.finish());
+    }
+
+    #[test]
+    fn import_partial_then_full_matches_uninterrupted() {
+        // The WebGPU live-snapshot path: import a partial record,
+        // snapshot, then import the full record — the final
+        // response must be bit-identical to importing the full
+        // record into a fresh session (the partial import is pure
+        // scratch; the GPU record itself is never disturbed).
+        let mut cpu = Session::new(&snyder_request(50)).expect("cpu session");
+        assert_eq!(cpu.step_chunk(50), (50, 50));
+        let (v, i) = cpu.sim.probe.series();
+        let record: Vec<f32> = (0..50)
+            .flat_map(|m| [v[m], i[m], 0.0, 0.0])
+            .collect();
+        drop(cpu);
+
+        let mut gpu = Session::new(&snyder_request(50)).expect("gpu session");
+        assert_eq!(gpu.import_probe(&record[..20 * 4], 4).expect("partial"), 20);
+        let snap = gpu.finish();
+        assert_eq!(snap.engine, "fdtd-webgpu");
+        assert_eq!(snap.steps, 20);
+        assert_eq!(snap.points.len(), 13);
+        for p in &snap.points {
+            assert!(p.impedance_real_ohms.is_finite());
+            assert!(p.s11_db.is_finite());
+        }
+        assert_eq!(gpu.import_probe(&record, 4).expect("full"), 50);
+        let snapped_final = gpu.finish();
+        drop(gpu);
+
+        let mut plain = Session::new(&snyder_request(50)).expect("gpu session");
+        assert_eq!(plain.import_probe(&record, 4).expect("full"), 50);
+        assert_response_bits_equal(&snapped_final, &plain.finish());
     }
 
     #[test]

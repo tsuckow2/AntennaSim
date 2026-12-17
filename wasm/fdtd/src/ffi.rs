@@ -254,7 +254,11 @@ pub extern "C" fn fdtd_session_total(handle: *mut c_void) -> u32 {
 ///
 /// Returns 0 when a buffer was written, -1 on null out-slots, -2 on
 /// allocation failure. Callable before the run completes (partial
-/// record) and more than once.
+/// record) and more than once — this is the live-snapshot path: it
+/// neither consumes nor perturbs the session, so the host may read
+/// a provisional result at chunk boundaries and keep stepping, and
+/// the final result stays bit-identical to an uninterrupted run's.
+/// No separate snapshot export is needed.
 ///
 /// # Safety
 /// `handle` must be a live handle from [`fdtd_session_create`];

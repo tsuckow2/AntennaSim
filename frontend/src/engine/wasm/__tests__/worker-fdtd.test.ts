@@ -17,6 +17,7 @@ import { makeDescriptor, makeFakeGpu } from "./fdtd-gpu-fake";
 interface FakeExportCalls {
   stepCalls: number;
   describeCalls: number;
+  resultCalls: number;
   importCalls: Array<{ nSteps: number; stride: number; record: Float32Array }>;
 }
 
@@ -43,10 +44,16 @@ function makeFakeExports(options: {
   };
   const seenRequests: FDTDSimulationRequest[] = [];
   const freedSessions: number[] = [];
-  const calls: FakeExportCalls = { stepCalls: 0, describeCalls: 0, importCalls: [] };
+  const calls: FakeExportCalls = {
+    stepCalls: 0,
+    describeCalls: 0,
+    resultCalls: 0,
+    importCalls: [],
+  };
   let done = 0;
   let total = 0;
   let importedProbe = false;
+  let importedSteps = 0;
   const errorBytes = new TextEncoder().encode(options.lastError ?? "");
 
   const exports: FDTDExports = {
@@ -83,9 +90,11 @@ function makeFakeExports(options: {
       const record = new Float32Array(memory.buffer, ptr, nSteps * stride).slice();
       calls.importCalls.push({ nSteps, stride, record });
       importedProbe = true;
+      importedSteps = nSteps;
       return 0;
     },
     fdtd_session_result: (_handle, outPtr, outLenPtr) => {
+      calls.resultCalls++;
       const result: FDTDSimulationResult = {
         engine: importedProbe ? "fdtd-webgpu" : "fdtd-wasm",
         points: [{ frequency_mhz: 2437, impedance_real_ohms: 50, impedance_imag_ohms: 0, s11_db: -30 }],
@@ -95,7 +104,9 @@ function makeFakeExports(options: {
         bandwidth_mhz: 54,
         tail_ratio: 1e-6,
         cells: 1000,
-        steps: total,
+        // Like the Rust session: steps actually run / imported so
+        // far, so mid-run snapshots report their partial count.
+        steps: importedProbe ? importedSteps : done,
         dt_s: 1e-12,
       };
       const bytes = new TextEncoder().encode(options.resultJson ?? JSON.stringify(result));
@@ -154,6 +165,75 @@ describe("worker-fdtd session driving (fake module)", () => {
     expect(freedSessions).toEqual([7]);
   });
 
+  it("attaches live snapshots to progress at chunk boundaries", async () => {
+    const { runFDTDSession } = await import("../worker-fdtd");
+    const { exports, calls } = makeFakeExports();
+    const snapshots: Array<{ done: number; steps: number; engine: string }> = [];
+    const result = await runFDTDSession(
+      exports,
+      { ...SNYDER_FDTD_PRESET, steps: 5000 },
+      (done, _total, _stage, snapshot) => {
+        if (snapshot) snapshots.push({ done, steps: snapshot.steps, engine: snapshot.engine });
+      },
+      2000,
+      { snapshotIntervalMs: 0 },
+    );
+    // Snapshots at each intermediate chunk, none at completion
+    // (the final result supersedes them).
+    expect(snapshots).toEqual([
+      { done: 2000, steps: 2000, engine: "fdtd-wasm" },
+      { done: 4000, steps: 4000, engine: "fdtd-wasm" },
+    ]);
+    expect(result.steps).toBe(5000);
+    expect(calls.resultCalls).toBe(3); // 2 snapshots + final
+  });
+
+  it("throttles snapshots by the snapshot interval", async () => {
+    const { runFDTDSession } = await import("../worker-fdtd");
+    const { exports, calls } = makeFakeExports();
+    let clock = 0;
+    const snapshotSteps: number[] = [];
+    await runFDTDSession(
+      exports,
+      { ...SNYDER_FDTD_PRESET, steps: 5000 },
+      (_done, _total, _stage, snapshot) => {
+        if (snapshot) snapshotSteps.push(snapshot.steps);
+        clock += 100; // 100 ms of wall time per progress post
+      },
+      1000,
+      { snapshotIntervalMs: 250, now: () => clock },
+    );
+    // First chunk snapshots immediately; then at most one per
+    // 250 ms of (fake) wall time.
+    expect(snapshotSteps).toEqual([1000, 4000]);
+    expect(calls.resultCalls).toBe(3);
+  });
+
+  it("adapts CPU chunk size toward ~500 ms when no chunk is given", async () => {
+    const { runFDTDSession } = await import("../worker-fdtd");
+    const { exports } = makeFakeExports();
+    // Fake clock: each now() call advances 250 ms, so a chunk
+    // measures 250 ms and the next chunk doubles toward the cap.
+    let clock = 0;
+    const progress: number[] = [];
+    const result = await runFDTDSession(
+      exports,
+      { ...SNYDER_FDTD_PRESET, steps: 100 },
+      (done) => progress.push(done),
+      undefined,
+      { snapshotIntervalMs: Number.POSITIVE_INFINITY, now: () => (clock += 250) },
+    );
+    expect(progress[0]).toBe(0);
+    expect(progress[1]).toBe(4); // starts small: first snapshot comes early
+    expect(progress[progress.length - 1]).toBe(100);
+    expect(result.steps).toBe(100);
+    // Chunk sizes grow (never shrink) under a steady fake rate.
+    const chunks = progress.slice(1).map((done, i) => done - (progress[i] as number));
+    for (let i = 1; i < chunks.length - 1; i++) {
+      expect(chunks[i] as number).toBeGreaterThanOrEqual(chunks[i - 1] as number);
+    }
+  });
+
   it("surfaces a module {error} result as a solving error", async () => {
     const { runFDTDSession } = await import("../worker-fdtd");
     const { exports, freedSessions } = makeFakeExports({
@@ -180,6 +260,27 @@ describe("worker-fdtd session driving (fake module)", () => {
       runFDTDSession(exports, { ...SNYDER_FDTD_PRESET, steps: 5000 }, () => undefined, 2000),
     ).rejects.toThrow(/stalled at step 2000 of 5000/);
     expect(freedSessions).toEqual([7]);
+  });
+});
+
+describe("worker-fdtd progress posting throttle", () => {
+  it("caps plain progress at ~4/s but always posts snapshots/stage/completion", async () => {
+    const { shouldPostFdtdProgress } = await import("../worker-fdtd");
+    const base = {
+      lastPostedAt: 1000,
+      lastStage: "solving" as const,
+      stage: "solving" as const,
+      stepsDone: 64,
+      stepsTotal: 30000,
+      hasSnapshot: false,
+    };
+    expect(shouldPostFdtdProgress({ ...base, now: 1100 })).toBe(false);
+    expect(shouldPostFdtdProgress({ ...base, now: 1250 })).toBe(true);
+    expect(shouldPostFdtdProgress({ ...base, now: 1100, hasSnapshot: true })).toBe(true);
+    expect(
+      shouldPostFdtdProgress({ ...base, now: 1100, lastStage: "loading-native" }),
+    ).toBe(true);
+    expect(shouldPostFdtdProgress({ ...base, now: 1100, stepsDone: 30000 })).toBe(true);
   });
 });
 
@@ -294,6 +395,43 @@ describe("worker-fdtd engine selection (fake module + fake GPU)", () => {
     expect(seenRequests).toHaveLength(1);
     expect(seenRequests[0]).not.toHaveProperty("engine");
     expect(freedSessions).toEqual([7]);
+  });
+
+  it("imports partial GPU records for live snapshots, then the full record", async () => {
+    const { runFDTDWebGPUSession } = await import("../worker-fdtd");
+    const steps = 130;
+    const descriptor = makeDescriptor({ nx: 16, ny: 16, nz: 8, totalSteps: steps });
+    const fullRecord = Float32Array.from({ length: 4 * steps }, (_, i) => i + 0.25);
+    const { exports, calls } = makeFakeExports({
+      gpuDescriptorJson: JSON.stringify(descriptor),
+    });
+    const { gpu } = makeFakeGpu({ recordData: fullRecord });
+    const snapshots: Array<{ done: number; steps: number; engine: string }> = [];
+    const progress: number[] = [];
+    const result = await runFDTDWebGPUSession(
+      exports,
+      { ...SNYDER_FDTD_PRESET, steps, engine: "webgpu" },
+      (done, _total, _stage, snapshot) => {
+        progress.push(done);
+        if (snapshot) snapshots.push({ done, steps: snapshot.steps, engine: snapshot.engine });
+      },
+      gpu,
+      64,
+      { snapshotIntervalMs: 0 },
+    );
+    // Partial imports at each intermediate chunk (record prefix),
+    // then the full record for the final result.
+    expect(calls.importCalls.map((c) => c.nSteps)).toEqual([64, 128, 130]);
+    expect(calls.importCalls[0]?.record).toEqual(fullRecord.slice(0, 64 * 4));
+    expect(calls.importCalls[1]?.record).toEqual(fullRecord.slice(0, 128 * 4));
+    expect(calls.importCalls[2]?.record).toEqual(fullRecord);
+    expect(snapshots).toEqual([
+      { done: 64, steps: 64, engine: "fdtd-webgpu" },
+      { done: 128, steps: 128, engine: "fdtd-webgpu" },
+    ]);
+    expect(progress).toEqual([0, 64, 128, 130]);
+    expect(result.engine).toBe("fdtd-webgpu");
+    expect(result.steps).toBe(130);
   });
 
   it("auto without WebGPU steps on the CPU, labelled fdtd-wasm", async () => {

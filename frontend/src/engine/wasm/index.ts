@@ -69,6 +69,14 @@ export interface FDTDProgressInfo {
   stepsDone: number;
   stepsTotal: number;
   stage: "validating" | "loading-native" | "solving";
+  /**
+   * Provisional result computed from the partial record so far
+   * (live snapshot, throttled to ~4/s by the worker). Present only
+   * on some solving updates; `provisional.steps` is the step count
+   * it was computed from and its `tail_ratio` shows how far the
+   * ringdown has decayed. The resolved final result supersedes it.
+   */
+  provisional?: FDTDSimulationResult;
 }
 
 // ---------------------------------------------------------------------------
@@ -246,6 +254,7 @@ function ensureFDTDWorkerListener(): void {
         stepsDone: data.steps_done,
         stepsTotal: data.steps_total,
         stage: data.stage,
+        ...(data.snapshot ? { provisional: data.snapshot } : {}),
       });
       return;
     }

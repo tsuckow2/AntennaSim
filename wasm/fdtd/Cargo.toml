@@ -10,7 +10,11 @@ name = "fdtd"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-rayon = "1.10"
+# >= 1.0.219: serde split into serde_core there; older serde in the
+# lockfile graph (via optional GPU deps) derives against a different
+# trait than serde_json expects and fails to compile.
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1"
 wgpu = { version = "24", optional = true }
 pollster = { version = "0.4", optional = true }
 bytemuck = { version = "1", features = ["derive"], optional = true }
@@ -28,3 +32,10 @@ required-features = ["gpu"]
 opt-level = 3
 lto = "thin"
 codegen-units = 16
+
+# Rayon parallelizes the non-ADE H/E k-slab updates and apply_pec
+# natively (FDTD_SERIAL=1 forces serial); the wasm32 build is
+# single-threaded (same kernels, serial drivers) and does not
+# link rayon.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = "1.10"

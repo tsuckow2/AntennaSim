@@ -33,8 +33,15 @@ export type {
 
 import type { SimulationResult, LumpedLoad, TransmissionLine, WireArc, GeometryTransformDef, CylindricalSymmetryDef } from "../api/nec";
 import type { FEMSimulationRequest, FEMSimulationResult } from "./fem";
+import type { FDTDSimulationRequest, FDTDSimulationResult } from "./fdtd";
 
 export type { FEMFrequencyPoint, FEMSimulationRequest, FEMSimulationResult } from "./fem";
+export type {
+  FDTDFrequencyPoint,
+  FDTDPatchConfig,
+  FDTDSimulationRequest,
+  FDTDSimulationResult,
+} from "./fdtd";
 
 // ---- Simulation request types ----
 
@@ -212,4 +219,8 @@ export interface SimulationEngine {
   /** Run the browser-only FEM solver when supported by the selected engine. */
   simulateFEM?(request: FEMSimulationRequest): Promise<FEMSimulationResult>;
   cancelFEM?(): void;
+
+  /** Run the browser-only FDTD solver when supported by the selected engine. */
+  simulateFDTD?(request: FDTDSimulationRequest): Promise<FDTDSimulationResult>;
+  cancelFDTD?(): void;
 }

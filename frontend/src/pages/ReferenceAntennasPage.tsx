@@ -19,6 +19,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { Navbar } from "../components/layout/Navbar";
 import { ModelIRPreview } from "../components/dsl/ModelIRPreview";
+import { FdtdPanel } from "../components/results/FdtdPanel";
 import { executeParametricScript } from "../dsl/executor";
 import type { ModelIR } from "../dsl/model-ir";
 import { cancelBrowserFEM, runBrowserFEM } from "../engine/wasm";
@@ -310,6 +311,8 @@ export function ReferenceAntennasPage() {
               card. Run-all queues the modeled cards sequentially, never in parallel.
             </p>
           </div>
+
+          <FdtdPanel />
 
           <div className="flex flex-wrap items-center gap-3 mb-6">
             <button

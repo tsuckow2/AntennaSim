@@ -86,7 +86,7 @@ const ENDIANNESS_SENTINEL: u32 = 0x12345678;
 
 /// Sanity limits mirrored from the TypeScript packer.
 pub const MAX_VERTICES: usize = 800_000;
-pub const MAX_TETS: usize = 4_600_000;
+pub const MAX_TETS: usize = 4_700_000;
 pub const MAX_REQUEST_BYTES: usize = 512 * 1024 * 1024;
 
 /// Boundary attribute: exterior facet with Silver–Müller ABC.

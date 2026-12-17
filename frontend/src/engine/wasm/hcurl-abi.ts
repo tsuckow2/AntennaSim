@@ -7,7 +7,7 @@ export const HCURL_ENDIANNESS_SENTINEL = 0x12345678;
 
 export const HCURL_LIMITS = {
   maxVertices: 800000,
-  maxTets: 4600000,
+  maxTets: 4700000,
   maxPoints: 201,
   maxRequestBytes: 512 * 1024 * 1024,
   perFrequencyTimeoutMs: 30000,

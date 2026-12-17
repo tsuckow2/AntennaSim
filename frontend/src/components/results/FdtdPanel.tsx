@@ -1,9 +1,13 @@
 /**
  * Minimal FDTD panel: Snyder preset, editable step count, engine
- * selector (Auto/WebGPU/CPU WASM), run/cancel with progress, and a
- * result summary + Zin/S11 table. Runs through runBrowserFDTD →
- * FDTD worker → Rust fdtd_solver.wasm (+ WebGPU driver when chosen
- * or auto-selected). The result header labels the engine that ran.
+ * selector (Auto/WebGPU/CPU WASM), run/cancel with progress, live
+ * provisional snapshots while stepping, and a result summary +
+ * Zin/S11 table. Runs through runBrowserFDTD → FDTD worker → Rust
+ * fdtd_solver.wasm (+ WebGPU driver when chosen or auto-selected).
+ * The result header labels the engine that ran. Provisional
+ * snapshots are labelled with their step count and tail ratio and
+ * are superseded by the final result; cancelling keeps the last
+ * provisional visible, labelled cancelled/provisional.
  */
 
 import { useCallback, useRef, useState } from "react";
@@ -15,12 +19,13 @@ import {
   type FDTDEngineChoice,
   type FDTDSimulationResult,
 } from "../../engine/fdtd";
-
-type PanelRun =
-  | { status: "idle" }
-  | { status: "running"; progress: FDTDProgressInfo | null }
-  | { status: "done"; result: FDTDSimulationResult; elapsedMs: number }
-  | { status: "error"; message: string };
+import {
+  applyFdtdProgress,
+  cancelFdtdRun,
+  failFdtdRun,
+  provisionalGuidance,
+  type FdtdPanelRun,
+} from "./fdtd-panel-state";
 
 function progressText(progress: FDTDProgressInfo | null): string {
   if (!progress) return "Starting…";
@@ -36,11 +41,92 @@ function fmt(value: number | null, digits: number, unit: string): string {
   return value == null || !Number.isFinite(value) ? "—" : `${value.toFixed(digits)} ${unit}`;
 }
 
+function ResultSummary({
+  result,
+  heading,
+  detail,
+}: {
+  result: FDTDSimulationResult;
+  heading: string;
+  detail: string;
+}) {
+  return (
+    <div className="mt-4">
+      <div className="flex flex-wrap items-center gap-3 mb-2">
+        <h3 className="text-sm font-medium text-text-primary">{heading}</h3>
+        <span className="text-xs text-text-secondary">{detail}</span>
+      </div>
+      <dl className="text-sm grid grid-cols-2 md:grid-cols-4 gap-2 mb-3">
+        {(
+          [
+            ["Resonant frequency", fmt(result.resonant_frequency_mhz, 1, "MHz")],
+            ["Rin at resonance", fmt(result.rin_ohms, 1, "Ω")],
+            ["S11 min", fmt(result.s11min_db, 1, "dB")],
+            ["−10 dB bandwidth", fmt(result.bandwidth_mhz, 1, "MHz")],
+          ] as [string, string][]
+        ).map(([label, value]) => (
+          <div key={label}>
+            <dt className="text-text-secondary">{label}</dt>
+            <dd className="text-text-primary">{value}</dd>
+          </div>
+        ))}
+      </dl>
+      <details>
+        <summary className="text-sm text-text-secondary cursor-pointer">
+          Zin / S11 table ({result.points.length} points)
+        </summary>
+        <table className="w-full text-sm mt-2">
+          <thead>
+            <tr className="text-left text-text-secondary">
+              <th className="font-medium pr-2">MHz</th>
+              <th className="font-medium pr-2">Re(Z) Ω</th>
+              <th className="font-medium pr-2">Im(Z) Ω</th>
+              <th className="font-medium">S11 dB</th>
+            </tr>
+          </thead>
+          <tbody>
+            {result.points.map((point) => (
+              <tr key={point.frequency_mhz} className="text-text-primary">
+                <td className="pr-2">{point.frequency_mhz.toFixed(1)}</td>
+                <td className="pr-2">{point.impedance_real_ohms.toFixed(2)}</td>
+                <td className="pr-2">{point.impedance_imag_ohms.toFixed(2)}</td>
+                <td>{point.s11_db.toFixed(2)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </details>
+    </div>
+  );
+}
+
+function ProvisionalSummary({
+  result,
+  stepsTotal,
+  cancelled,
+}: {
+  result: FDTDSimulationResult;
+  stepsTotal: number | null;
+  cancelled?: boolean;
+}) {
+  const ofTotal = stepsTotal ? ` of ${stepsTotal.toLocaleString()}` : "";
+  return (
+    <ResultSummary
+      result={result}
+      heading={cancelled ? "Provisional (cancelled)" : "Provisional (live)"}
+      detail={
+        `${result.engine} · ${result.steps.toLocaleString()}${ofTotal} steps · ` +
+        `tail ${result.tail_ratio.toExponential(2)} — ${provisionalGuidance(result)}`
+      }
+    />
+  );
+}
+
 export function FdtdPanel() {
   const [steps, setSteps] = useState(SNYDER_FDTD_PRESET.steps);
   const [engine, setEngine] = useState<FDTDEngineChoice>("auto");
   const webgpuAvailable = typeof navigator !== "undefined" && "gpu" in navigator;
-  const [run, setRun] = useState<PanelRun>({ status: "idle" });
+  const [run, setRun] = useState<FdtdPanelRun>({ status: "idle" });
   const cancelRequestedRef = useRef(false);
 
   const runSnyder = useCallback(async () => {
@@ -51,21 +137,17 @@ export function FdtdPanel() {
       const result = await runBrowserFDTD(
         { ...SNYDER_FDTD_PRESET, steps, engine },
         (progress) => {
-          setRun((prev) =>
-            prev.status === "running" ? { status: "running", progress } : prev,
-          );
+          setRun((prev) => applyFdtdProgress(prev, progress));
         },
       );
       setRun({ status: "done", result, elapsedMs: performance.now() - startedAt });
     } catch (error) {
       if (cancelRequestedRef.current || error instanceof FDTDRunAbortedError) {
-        setRun({ status: "idle" });
+        setRun((prev) => cancelFdtdRun(prev));
         return;
       }
-      setRun({
-        status: "error",
-        message: error instanceof Error ? error.message : String(error),
-      });
+      const message = error instanceof Error ? error.message : String(error);
+      setRun((prev) => failFdtdRun(prev, message));
     }
   }, [steps, engine]);
 
@@ -75,14 +157,19 @@ export function FdtdPanel() {
   }, []);
 
   const running = run.status === "running";
+  const headerEngine =
+    run.status === "done"
+      ? run.result.engine
+      : (run.status === "running" || run.status === "cancelled" || run.status === "error") &&
+          run.provisional
+        ? run.provisional.engine
+        : "fdtd";
 
   return (
     <section className="rounded-lg border border-border bg-surface p-4 mb-6">
       <div className="flex flex-wrap items-baseline justify-between gap-2 mb-1">
         <h2 className="text-lg font-semibold text-text-primary">FDTD — Snyder patch</h2>
-        <span className="text-xs font-medium text-text-secondary">
-          {run.status === "done" ? run.result.engine : "fdtd"}
-        </span>
+        <span className="text-xs font-medium text-text-secondary">{headerEngine}</span>
       </div>
       <p className="text-xs text-text-secondary mb-3">
         Time-domain solve of the Snyder preset (28.2084 × 37.5789 mm patch on
@@ -91,7 +178,9 @@ export function FdtdPanel() {
         HFSS reference: 2437 MHz, 50 Ω, 54 MHz bandwidth.{" "}
         {engine === "webgpu" || (engine === "auto" && webgpuAvailable)
           ? "WebGPU stepping is the interactive path — the full 30,000-step record runs in seconds to minutes on a discrete GPU."
-          : "CPU WASM stepping runs at roughly 3 steps/s at this mesh, so the default 30,000-step record takes hours — lower the step count for a quick look, and treat short-record results as approximate."}
+          : "CPU WASM stepping runs at roughly 3 steps/s at this mesh, so the default 30,000-step record takes hours — lower the step count for a quick look, and treat short-record results as approximate."}{" "}
+        Provisional results update live while stepping; cancel any time and
+        the last provisional stays visible.
         {engine === "auto" && !webgpuAvailable
           ? " This browser does not expose WebGPU, so Auto falls back to the CPU path."
           : ""}
@@ -143,61 +232,42 @@ export function FdtdPanel() {
             <span className="text-sm text-text-secondary">{progressText(run.progress)}</span>
           </>
         )}
+        {run.status === "cancelled" && (
+          <span className="text-sm text-text-secondary">
+            Cancelled{run.progress ? ` at ${run.progress.stepsDone.toLocaleString()} / ${run.progress.stepsTotal.toLocaleString()} steps` : ""}.
+          </span>
+        )}
         {run.status === "error" && <span className="text-sm text-bad">{run.message}</span>}
       </div>
 
+      {run.status === "running" && run.provisional && (
+        <ProvisionalSummary
+          result={run.provisional}
+          stepsTotal={run.progress?.stepsTotal ?? null}
+        />
+      )}
+      {run.status === "cancelled" && run.provisional && (
+        <ProvisionalSummary
+          result={run.provisional}
+          stepsTotal={run.progress?.stepsTotal ?? null}
+          cancelled
+        />
+      )}
+      {run.status === "error" && run.provisional && (
+        <ProvisionalSummary result={run.provisional} stepsTotal={null} />
+      )}
+
       {run.status === "done" && (
-        <div className="mt-4">
-          <div className="flex flex-wrap items-center gap-3 mb-2">
-            <h3 className="text-sm font-medium text-text-primary">Measured (this run)</h3>
-            <span className="text-xs text-text-secondary">
-              {run.result.engine} · {(run.elapsedMs / 1000).toFixed(1)} s ·{" "}
-              {run.result.cells.toLocaleString()} cells ·{" "}
-              {run.result.steps.toLocaleString()} steps · tail{" "}
-              {run.result.tail_ratio.toExponential(2)}
-            </span>
-          </div>
-          <dl className="text-sm grid grid-cols-2 md:grid-cols-4 gap-2 mb-3">
-            {(
-              [
-                ["Resonant frequency", fmt(run.result.resonant_frequency_mhz, 1, "MHz")],
-                ["Rin at resonance", fmt(run.result.rin_ohms, 1, "Ω")],
-                ["S11 min", fmt(run.result.s11min_db, 1, "dB")],
-                ["−10 dB bandwidth", fmt(run.result.bandwidth_mhz, 1, "MHz")],
-              ] as [string, string][]
-            ).map(([label, value]) => (
-              <div key={label}>
-                <dt className="text-text-secondary">{label}</dt>
-                <dd className="text-text-primary">{value}</dd>
-              </div>
-            ))}
-          </dl>
-          <details>
-            <summary className="text-sm text-text-secondary cursor-pointer">
-              Zin / S11 table ({run.result.points.length} points)
-            </summary>
-            <table className="w-full text-sm mt-2">
-              <thead>
-                <tr className="text-left text-text-secondary">
-                  <th className="font-medium pr-2">MHz</th>
-                  <th className="font-medium pr-2">Re(Z) Ω</th>
-                  <th className="font-medium pr-2">Im(Z) Ω</th>
-                  <th className="font-medium">S11 dB</th>
-                </tr>
-              </thead>
-              <tbody>
-                {run.result.points.map((point) => (
-                  <tr key={point.frequency_mhz} className="text-text-primary">
-                    <td className="pr-2">{point.frequency_mhz.toFixed(1)}</td>
-                    <td className="pr-2">{point.impedance_real_ohms.toFixed(2)}</td>
-                    <td className="pr-2">{point.impedance_imag_ohms.toFixed(2)}</td>
-                    <td>{point.s11_db.toFixed(2)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </details>
-        </div>
+        <ResultSummary
+          result={run.result}
+          heading="Measured (this run)"
+          detail={
+            `${run.result.engine} · ${(run.elapsedMs / 1000).toFixed(1)} s · ` +
+            `${run.result.cells.toLocaleString()} cells · ` +
+            `${run.result.steps.toLocaleString()} steps · tail ` +
+            `${run.result.tail_ratio.toExponential(2)}`
+          }
+        />
       )}
     </section>
   );

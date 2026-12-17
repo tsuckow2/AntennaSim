@@ -88,6 +88,45 @@ describe("WasmEngine FDTD cancellation/timeout coordinator", () => {
     await expect(promise).resolves.toEqual(okResult);
   });
 
+  it("passes live provisional snapshots through progress", async () => {
+    const { runBrowserFDTD } = await import("../index");
+    const seen: unknown[] = [];
+    const promise = runBrowserFDTD(SNYDER_FDTD_PRESET, (progress) => {
+      seen.push(progress);
+    });
+    const worker = MockWorker.instances[0]!;
+    const msg = worker.lastPosted as FDTDWorkerMessage;
+    const snapshot = { ...okResult, steps: 64, tail_ratio: 0.05 };
+    worker.emitMessage({
+      type: "progress",
+      id: msg.id,
+      generation: msg.generation,
+      steps_done: 64,
+      steps_total: SNYDER_FDTD_PRESET.steps,
+      stage: "solving",
+      snapshot,
+    });
+    worker.emitMessage({
+      type: "progress",
+      id: msg.id,
+      generation: msg.generation,
+      steps_done: 128,
+      steps_total: SNYDER_FDTD_PRESET.steps,
+      stage: "solving",
+    });
+    worker.emitMessage({ type: "success", id: msg.id, generation: msg.generation, result: okResult });
+    await expect(promise).resolves.toEqual(okResult);
+    expect(seen).toEqual([
+      {
+        stepsDone: 64,
+        stepsTotal: SNYDER_FDTD_PRESET.steps,
+        stage: "solving",
+        provisional: snapshot,
+      },
+      { stepsDone: 128, stepsTotal: SNYDER_FDTD_PRESET.steps, stage: "solving" },
+    ]);
+  });
+
   it("terminates/recreates FDTD worker and rejects as cancelled", async () => {
     const { WasmEngine } = await import("../index");
     const { FDTDRunAbortedError } = await import("../../fdtd");

@@ -299,6 +299,45 @@ describe("fdtd-gpu run (mock device)", () => {
     expect(staging?.mapped).toBe(false);
   });
 
+  it("reads back partial records for live snapshots, throttled", async () => {
+    const totalSteps = 130;
+    const descriptor = makeDescriptor({ totalSteps });
+    const recordData = Float32Array.from({ length: 4 * totalSteps }, (_, i) => i * 0.5);
+    const { gpu, device } = makeFakeGpu({ recordData });
+    const gpuDevice = await acquireFdtdGpuDevice(gpu, descriptor);
+    const progress: Array<[number, number]> = [];
+    const snapshots: Array<{ done: number; record: Float32Array }> = [];
+    let clock = 0;
+    const record = await runFdtdWebGPU(gpuDevice, descriptor, makeUploadSource(), {
+      chunkSteps: 32,
+      snapshotIntervalMs: 250,
+      // Each now() call advances 100 ms: snapshots at the first
+      // chunk, then only once 250 ms have passed.
+      now: () => (clock += 100),
+      onProgress: (done, total) => progress.push([done, total]),
+      onSnapshot: (prefix, done) => {
+        snapshots.push({ done, record: prefix });
+      },
+    });
+    expect(record).toEqual(recordData);
+    // Chunks at 32/64/96/128/130: snapshot at 32 (first chunk),
+    // throttled at 64/96, snapshot again at 128; the final chunk
+    // reports progress, not a snapshot.
+    expect(snapshots.map((s) => s.done)).toEqual([32, 128]);
+    expect(snapshots[0]?.record).toEqual(recordData.slice(0, 32 * 4));
+    expect(snapshots[1]?.record).toEqual(recordData.slice(0, 128 * 4));
+    // Snapshot chunks replace onProgress; other chunks report it.
+    expect(progress).toEqual([[0, 130], [64, 130], [96, 130], [130, 130]]);
+    // Partial copies sized to the prefix, then the full record,
+    // all through the one staging buffer.
+    expect(device.copies.map((c) => c.size)).toEqual([32 * 16, 128 * 16, 130 * 16]);
+    expect(device.copies.every((c) => c.destLabel === "fdtd-record-staging")).toBe(true);
+    expect(device.buffers.filter((b) => b.label === "fdtd-record-staging")).toHaveLength(1);
+    expect(device.buffers.every((b) => b.destroyed)).toBe(true);
+    const staging = device.buffers.find((b) => b.label === "fdtd-record-staging");
+    expect(staging?.mapped).toBe(false);
+  });
+
   it("binds the face window (offset 0, size 32) in CPML bind groups", async () => {
     const descriptor = makeDescriptor({ totalSteps: 1 });
     const { gpu, device } = makeFakeGpu({ recordData: new Float32Array(4) });

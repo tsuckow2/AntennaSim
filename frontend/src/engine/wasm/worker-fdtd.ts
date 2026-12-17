@@ -65,6 +65,14 @@ export interface FDTDWorkerProgress {
   steps_done: number;
   steps_total: number;
   stage: FDTDStage;
+  /**
+   * Provisional result from the partial record so far (live
+   * snapshot), present on throttled chunk boundaries while solving.
+   * `snapshot.steps` is the step count it was computed from; the
+   * final result arrives with the success message and supersedes
+   * every snapshot.
+   */
+  snapshot?: FDTDSimulationResult;
 }
 
 export type FDTDWorkerResponse = FDTDWorkerSuccess | FDTDWorkerError | FDTDWorkerProgress;
@@ -233,7 +241,32 @@ function lastError(exports: FDTDExports): string {
   }
 }
 
-type FDTDProgressCallback = (stepsDone: number, stepsTotal: number, stage: FDTDStage) => void;
+type FDTDProgressCallback = (
+  stepsDone: number,
+  stepsTotal: number,
+  stage: FDTDStage,
+  snapshot?: FDTDSimulationResult,
+) => void;
+
+/**
+ * Minimum milliseconds between live snapshots (provisional results
+ * computed from the partial record). 250 ms caps panel updates at
+ * ~4/s; the first completed chunk snapshots immediately. Snapshot
+ * cost is negligible next to stepping: the Rust DFT is
+ * O(n_freq · steps_done) (~1.8M multiply-adds for the full Snyder
+ * record) plus, on the GPU path, a partial-record copy of
+ * 16 B/step done. Snapshot failures are best-effort — a failed
+ * snapshot is skipped, never fails the run; the final result read
+ * remains authoritative.
+ */
+export const FDTD_SNAPSHOT_INTERVAL_MS = 250;
+
+export interface FDTDSnapshotOptions {
+  /** Override the snapshot throttle (tests use 0 / Infinity). */
+  snapshotIntervalMs?: number;
+  /** Clock for throttling/adaptive chunking (tests inject a fake). */
+  now?: () => number;
+}
 
 /**
  * Create a session from the JSON request. The engine choice is a
@@ -328,25 +361,45 @@ function readSessionResult(
   return result;
 }
 
+/** Target wall time per CPU chunk when chunking adaptively. */
+const FDTD_CPU_CHUNK_TARGET_MS = 500;
+
 /**
  * Drive one session on the CPU: create from the JSON request, step
  * in chunks (yielding between chunks so progress posts flush), then
  * read the JSON result. Exported for unit tests, which drive it
  * with a fake module instead of the real artifact.
+ *
+ * Live snapshots: at throttled chunk boundaries the provisional
+ * result is read from the live session (`fdtd_session_result` is
+ * callable mid-run and does not perturb stepping — verified in the
+ * Rust tests) and attached to the progress callback.
+ *
+ * Chunking: an explicit `chunkSteps` is used verbatim. Otherwise
+ * chunks adapt to ~500 ms of stepping (starting at 4 steps, capped
+ * at FDTD_CHUNK_STEPS): at the Snyder mesh's ~3 steps/s a fixed
+ * 2000-step chunk would hide progress and snapshots for ~10
+ * minutes, while small grids still reach large chunks quickly.
  */
 export async function runFDTDSession(
   exports: FDTDExports,
   request: FDTDSimulationRequest,
   onProgress: FDTDProgressCallback,
-  chunkSteps: number = FDTD_CHUNK_STEPS,
+  chunkSteps?: number,
+  options: FDTDSnapshotOptions = {},
 ): Promise<FDTDSimulationResult> {
   const handle = createSession(exports, request);
   try {
     const total = exports.fdtd_session_total(handle) || request.steps;
+    const now = options.now ?? (() => performance.now());
+    const snapshotIntervalMs = options.snapshotIntervalMs ?? FDTD_SNAPSHOT_INTERVAL_MS;
+    let lastSnapshotAt = Number.NEGATIVE_INFINITY;
+    let chunk = chunkSteps ?? Math.min(4, total);
     let done = 0;
     onProgress(0, total, "solving");
     while (done < total) {
-      const advanced = exports.fdtd_session_step(handle, Math.min(chunkSteps, total - done));
+      const chunkStartedAt = now();
+      const advanced = exports.fdtd_session_step(handle, Math.min(chunk, total - done));
       if (advanced <= done) {
         const detail = lastError(exports);
         throw new FDTDStagedError(
@@ -354,8 +407,31 @@ export async function runFDTDSession(
           `FDTD solver stalled at step ${done} of ${total}${detail ? `: ${detail}` : ""}`,
         );
       }
+      const stepped = advanced - done;
       done = advanced;
-      onProgress(done, total, "solving");
+      if (chunkSteps === undefined && done < total) {
+        const elapsedMs = now() - chunkStartedAt;
+        chunk =
+          elapsedMs > 0
+            ? Math.max(
+                1,
+                Math.min(
+                  FDTD_CHUNK_STEPS,
+                  Math.round((stepped * FDTD_CPU_CHUNK_TARGET_MS) / elapsedMs),
+                ),
+              )
+            : FDTD_CHUNK_STEPS;
+      }
+      let snapshot: FDTDSimulationResult | undefined;
+      if (done < total && now() - lastSnapshotAt >= snapshotIntervalMs) {
+        lastSnapshotAt = now();
+        try {
+          snapshot = readSessionResult(exports, handle);
+        } catch {
+          snapshot = undefined; // best-effort; final read is authoritative
+        }
+      }
+      onProgress(done, total, "solving", snapshot);
       if (done < total) {
         // Yield so the progress message flushes before the next chunk.
         await new Promise((resolve) => setTimeout(resolve, 0));
@@ -377,12 +453,43 @@ export const FDTD_GPU_CHUNK_STEPS = 64;
  * Exported for unit tests (fake module + fake GPU). Any failure is
  * a solving-stage error; there is no CPU substitution here.
  */
+/** Copy a GPU probe record into WASM memory and import it. */
+function importProbeRecord(
+  exports: FDTDExports,
+  handle: number,
+  record: Float32Array,
+  nSteps: number,
+): void {
+  const recordPtr = exports.fdtd_solver_alloc(record.byteLength);
+  if (!recordPtr) {
+    throw new FDTDStagedError(
+      "solving",
+      "FDTD solver failed to allocate the probe record buffer",
+    );
+  }
+  let importCode: number;
+  try {
+    new Float32Array(exports.memory.buffer, recordPtr, record.length).set(record);
+    importCode = exports.fdtd_session_import_probe(handle, recordPtr, nSteps, 4);
+  } finally {
+    exports.fdtd_solver_free(recordPtr);
+  }
+  if (importCode !== 0) {
+    const detail = lastError(exports);
+    throw new FDTDStagedError(
+      "solving",
+      `FDTD solver rejected the GPU probe record (code ${importCode})${detail ? `: ${detail}` : ""}`,
+    );
+  }
+}
+
 export async function runFDTDWebGPUSession(
   exports: FDTDExports,
   request: FDTDSimulationRequest,
   onProgress: FDTDProgressCallback,
   gpu: GpuLike,
   chunkSteps: number = FDTD_GPU_CHUNK_STEPS,
+  options: FDTDSnapshotOptions = {},
 ): Promise<FDTDSimulationResult> {
   const handle = createSession(exports, request);
   try {
@@ -417,6 +524,24 @@ export async function runFDTDWebGPUSession(
         {
           chunkSteps,
           onProgress: (done, total) => onProgress(done, total, "solving"),
+          snapshotIntervalMs: options.snapshotIntervalMs ?? FDTD_SNAPSHOT_INTERVAL_MS,
+          ...(options.now ? { now: options.now } : {}),
+          // Live snapshot: import the partial record into this
+          // session as scratch (a second session would double the
+          // ~445 MB WASM allocation; the final import below
+          // overwrites the scratch series, and the GPU record
+          // itself is only read). Best-effort: a failed snapshot
+          // reports plain progress and never fails the run.
+          onSnapshot: (prefix, done, total) => {
+            let snapshot: FDTDSimulationResult | undefined;
+            try {
+              importProbeRecord(exports, handle, prefix, done);
+              snapshot = readSessionResult(exports, handle);
+            } catch {
+              snapshot = undefined;
+            }
+            onProgress(done, total, "solving", snapshot);
+          },
         },
       );
     } catch (error) {
@@ -428,32 +553,7 @@ export async function runFDTDWebGPUSession(
       device?.destroy?.();
     }
 
-    const recordPtr = exports.fdtd_solver_alloc(record.byteLength);
-    if (!recordPtr) {
-      throw new FDTDStagedError(
-        "solving",
-        "FDTD solver failed to allocate the probe record buffer",
-      );
-    }
-    let importCode: number;
-    try {
-      new Float32Array(exports.memory.buffer, recordPtr, record.length).set(record);
-      importCode = exports.fdtd_session_import_probe(
-        handle,
-        recordPtr,
-        descriptor.total_steps,
-        4,
-      );
-    } finally {
-      exports.fdtd_solver_free(recordPtr);
-    }
-    if (importCode !== 0) {
-      const detail = lastError(exports);
-      throw new FDTDStagedError(
-        "solving",
-        `FDTD solver rejected the GPU probe record (code ${importCode})${detail ? `: ${detail}` : ""}`,
-      );
-    }
+    importProbeRecord(exports, handle, record, descriptor.total_steps);
     const result = readSessionResult(exports, handle);
     if (result.engine !== "fdtd-webgpu") {
       throw new FDTDStagedError(
@@ -527,10 +627,49 @@ async function solve(
   return solveFDTDWithModule(exports, request, onProgress, gpu);
 }
 
+/**
+ * Panel-update throttle for progress posts: at most one plain
+ * progress post per snapshot interval (~4/s), but stage changes,
+ * completion, and snapshot-carrying updates always post (snapshots
+ * are already throttled at the source). Exported for tests.
+ */
+export function shouldPostFdtdProgress(args: {
+  lastPostedAt: number;
+  lastStage: FDTDStage | null;
+  now: number;
+  stage: FDTDStage;
+  stepsDone: number;
+  stepsTotal: number;
+  hasSnapshot: boolean;
+}): boolean {
+  if (args.hasSnapshot) return true;
+  if (args.stage !== args.lastStage) return true;
+  if (args.stepsTotal > 0 && args.stepsDone >= args.stepsTotal) return true;
+  return args.now - args.lastPostedAt >= FDTD_SNAPSHOT_INTERVAL_MS;
+}
+
 self.onmessage = async (event: MessageEvent<FDTDWorkerMessage>) => {
   const message = event.data;
   if (message.type !== "fdtd_simulate") return;
-  const postProgress: FDTDProgressCallback = (steps_done, steps_total, stage) =>
+  let lastPostedAt = Number.NEGATIVE_INFINITY;
+  let lastStage: FDTDStage | null = null;
+  const postProgress: FDTDProgressCallback = (steps_done, steps_total, stage, snapshot) => {
+    const now = performance.now();
+    if (
+      !shouldPostFdtdProgress({
+        lastPostedAt,
+        lastStage,
+        now,
+        stage,
+        stepsDone: steps_done,
+        stepsTotal: steps_total,
+        hasSnapshot: snapshot !== undefined,
+      })
+    ) {
+      return;
+    }
+    lastPostedAt = now;
+    lastStage = stage;
     self.postMessage({
       type: "progress",
       id: message.id,
@@ -538,7 +677,9 @@ self.onmessage = async (event: MessageEvent<FDTDWorkerMessage>) => {
       steps_done,
       steps_total,
       stage,
+      ...(snapshot ? { snapshot } : {}),
     } satisfies FDTDWorkerProgress);
+  };
   try {
     const result = await solve(message.request, postProgress);
     self.postMessage({

@@ -655,6 +655,30 @@ export interface FDTDGpuRunOptions {
   chunkSteps?: number;
   onProgress?: (stepsDone: number, stepsTotal: number) => void;
   isCancelled?: () => boolean;
+  /**
+   * Live snapshot: after a chunk, copy the record prefix written so
+   * far (`stepsDone` rows of 4 f32) through the staging buffer and
+   * hand it to this callback, which typically imports it into a
+   * scratch Rust session for a provisional DFT. The GPU record
+   * itself is only read, never disturbed, and the final readback
+   * is unaffected. When a snapshot is taken for a chunk it
+   * replaces that chunk's onProgress call (the callback is
+   * responsible for reporting progress with the snapshot). Errors
+   * thrown by the callback propagate; callers wanting best-effort
+   * snapshots should catch inside the callback.
+   */
+  onSnapshot?: (record: Float32Array, stepsDone: number, stepsTotal: number) => void | Promise<void>;
+  /**
+   * Minimum milliseconds between snapshots (default 250, i.e. at
+   * most ~4/s). The first completed chunk snapshots immediately.
+   * Snapshot cost is one partial-record copy (≤16 B/step done;
+   * 480 KB for the full 30k Snyder record) plus a map — small
+   * next to a 64-step chunk, and the queue is already drained at
+   * every chunk boundary for progress/cancel.
+   */
+  snapshotIntervalMs?: number;
+  /** Clock for snapshot throttling (tests inject a fake). */
+  now?: () => number;
 }
 
 function expandU8ToU32(view: ArrayBufferView, name: string, len: number): Uint32Array {
@@ -832,63 +856,100 @@ export async function runFdtdWebGPU(
     }
     await popValidationError("setup");
 
-    // Chunked stepping: one encoder + compute pass per chunk.
-    let done = 0;
-    options.onProgress?.(0, totalSteps);
-    while (done < totalSteps) {
-      if (options.isCancelled?.()) throw new FDTDGpuCancelledError();
-      const stepsThisChunk = Math.min(chunkSteps, totalSteps - done);
-      device.pushErrorScope?.("validation");
-      const encoder = device.createCommandEncoder();
-      const pass = encoder.beginComputePass();
-      for (let step = 0; step < stepsThisChunk; step++) {
-        for (const dispatch of dispatchPlan) {
-          const entry = prepared.get(dispatch.entry) as PreparedEntry;
-          pass.setPipeline(entry.pipeline);
-          for (const { group, bindGroup, dynamic } of entry.bindGroups) {
-            if (dynamic) {
-              pass.setBindGroup(group, bindGroup, [
-                (dispatch.faceIndex ?? 0) * FDTD_GPU_FACE_SLOT_BYTES,
-              ]);
-            } else {
-              pass.setBindGroup(group, bindGroup);
-            }
-          }
-          pass.dispatchWorkgroups(...dispatch.workgroups);
-        }
+    // Staging buffer for record readback, created up front when
+    // live snapshots are wanted so partial copies reuse it; the
+    // final readback uses the same buffer either way.
+    const recordPlan = bufferPlan.get("record") as FDTDGpuBufferPlanEntry;
+    let staging: GpuBufferLike | undefined;
+    let stagingMapped = false;
+    const ensureStaging = (): GpuBufferLike => {
+      if (!staging) {
+        staging = device.createBuffer({
+          label: "fdtd-record-staging",
+          size: recordPlan.byteSize,
+          usage: FDTD_GPU_BUFFER_USAGE.MAP_READ | FDTD_GPU_BUFFER_USAGE.COPY_DST,
+        });
+        created.push(staging);
       }
-      pass.end();
+      return staging;
+    };
+    /** Copy the first `steps` record rows out through staging. */
+    const readRecordPrefix = async (steps: number): Promise<Float32Array> => {
+      const buffer = ensureStaging();
+      const byteSize = steps * FDTD_GPU_RECORD_STRIDE * 4;
+      const encoder = device.createCommandEncoder();
+      encoder.copyBufferToBuffer(
+        buffers.get("record") as GpuBufferLike,
+        0,
+        buffer,
+        0,
+        byteSize,
+      );
       device.queue.submit([encoder.finish()]);
       await raceLost(device.queue.onSubmittedWorkDone());
-      await popValidationError(`stepping (steps ${done}..${done + stepsThisChunk})`);
-      done += stepsThisChunk;
-      options.onProgress?.(done, totalSteps);
-    }
-    if (options.isCancelled?.()) throw new FDTDGpuCancelledError();
+      await raceLost(buffer.mapAsync(FDTD_GPU_MAP_MODE_READ));
+      stagingMapped = true;
+      try {
+        return new Float32Array(buffer.getMappedRange().slice(0, byteSize));
+      } finally {
+        buffer.unmap();
+        stagingMapped = false;
+      }
+    };
+    if (options.onSnapshot) ensureStaging();
 
-    // Read back the record through a staging buffer.
-    const recordPlan = bufferPlan.get("record") as FDTDGpuBufferPlanEntry;
-    const staging = device.createBuffer({
-      label: "fdtd-record-staging",
-      size: recordPlan.byteSize,
-      usage: FDTD_GPU_BUFFER_USAGE.MAP_READ | FDTD_GPU_BUFFER_USAGE.COPY_DST,
-    });
-    created.push(staging);
-    const encoder = device.createCommandEncoder();
-    encoder.copyBufferToBuffer(
-      buffers.get("record") as GpuBufferLike,
-      0,
-      staging,
-      0,
-      recordPlan.byteSize,
-    );
-    device.queue.submit([encoder.finish()]);
-    await raceLost(device.queue.onSubmittedWorkDone());
-    await raceLost(staging.mapAsync(FDTD_GPU_MAP_MODE_READ));
+    // Chunked stepping: one encoder + compute pass per chunk.
+    const snapshotIntervalMs = options.snapshotIntervalMs ?? 250;
+    const now = options.now ?? (() => performance.now());
+    let lastSnapshotAt = Number.NEGATIVE_INFINITY;
+    let done = 0;
+    options.onProgress?.(0, totalSteps);
     try {
-      const record = new Float32Array(
-        staging.getMappedRange().slice(0, recordPlan.byteSize),
-      );
+      while (done < totalSteps) {
+        if (options.isCancelled?.()) throw new FDTDGpuCancelledError();
+        const stepsThisChunk = Math.min(chunkSteps, totalSteps - done);
+        device.pushErrorScope?.("validation");
+        const encoder = device.createCommandEncoder();
+        const pass = encoder.beginComputePass();
+        for (let step = 0; step < stepsThisChunk; step++) {
+          for (const dispatch of dispatchPlan) {
+            const entry = prepared.get(dispatch.entry) as PreparedEntry;
+            pass.setPipeline(entry.pipeline);
+            for (const { group, bindGroup, dynamic } of entry.bindGroups) {
+              if (dynamic) {
+                pass.setBindGroup(group, bindGroup, [
+                  (dispatch.faceIndex ?? 0) * FDTD_GPU_FACE_SLOT_BYTES,
+                ]);
+              } else {
+                pass.setBindGroup(group, bindGroup);
+              }
+            }
+            pass.dispatchWorkgroups(...dispatch.workgroups);
+          }
+        }
+        pass.end();
+        device.queue.submit([encoder.finish()]);
+        await raceLost(device.queue.onSubmittedWorkDone());
+        await popValidationError(`stepping (steps ${done}..${done + stepsThisChunk})`);
+        done += stepsThisChunk;
+        if (
+          options.onSnapshot &&
+          done < totalSteps &&
+          now() - lastSnapshotAt >= snapshotIntervalMs
+        ) {
+          lastSnapshotAt = now();
+          const prefix = await readRecordPrefix(done);
+          // The snapshot callback reports progress for this chunk
+          // (see FDTDGpuRunOptions.onSnapshot).
+          await options.onSnapshot(prefix, done, totalSteps);
+        } else {
+          options.onProgress?.(done, totalSteps);
+        }
+      }
+      if (options.isCancelled?.()) throw new FDTDGpuCancelledError();
+
+      // Read back the full record through the staging buffer.
+      const record = await readRecordPrefix(totalSteps);
       if (record.length !== FDTD_GPU_RECORD_STRIDE * totalSteps) {
         throw new Error(
           `FDTD WebGPU record has ${record.length} f32, expected ${FDTD_GPU_RECORD_STRIDE * totalSteps}`,
@@ -896,7 +957,13 @@ export async function runFdtdWebGPU(
       }
       return record;
     } finally {
-      staging.unmap();
+      if (staging && stagingMapped) {
+        try {
+          staging.unmap();
+        } catch {
+          // Best-effort; buffer destruction follows in the outer finally.
+        }
+      }
     }
   } finally {
     for (const buffer of created) {

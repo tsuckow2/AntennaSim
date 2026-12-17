@@ -76,7 +76,16 @@ describe("fdtd-shaders.generated.ts freshness vs gpu.rs", () => {
     }
     const benchDecl = JSON.parse(/const SOLVER_DECL = (\{.*\});/.exec(bench)?.[1] ?? "null");
     const benchUsage = JSON.parse(/const SOLVER_USAGE = (\{.*\});/.exec(bench)?.[1] ?? "null");
-    expect(benchDecl).toEqual(FDTD_SHADER_DECL);
+    // The bench decl predates the driver's `group` field; compare the
+    // shared binding/kind/access shape (group itself is pinned by the
+    // extraction-vs-generated checks above).
+    const declWithoutGroup = Object.fromEntries(
+      Object.entries(FDTD_SHADER_DECL).map(([name, d]) => [
+        name,
+        { binding: d.binding, kind: d.kind, rw: d.rw },
+      ]),
+    );
+    expect(benchDecl).toEqual(declWithoutGroup);
     expect(benchUsage).toEqual(FDTD_SHADER_USAGE);
   });
 });

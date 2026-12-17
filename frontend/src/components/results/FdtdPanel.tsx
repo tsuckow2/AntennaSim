@@ -1,7 +1,9 @@
 /**
- * Minimal FDTD panel (slice 1): Snyder preset, editable step count,
- * run/cancel with progress, and a result summary + Zin/S11 table.
- * Runs through runBrowserFDTD → FDTD worker → Rust fdtd_solver.wasm.
+ * Minimal FDTD panel: Snyder preset, editable step count, engine
+ * selector (Auto/WebGPU/CPU WASM), run/cancel with progress, and a
+ * result summary + Zin/S11 table. Runs through runBrowserFDTD →
+ * FDTD worker → Rust fdtd_solver.wasm (+ WebGPU driver when chosen
+ * or auto-selected). The result header labels the engine that ran.
  */
 
 import { useCallback, useRef, useState } from "react";
@@ -10,6 +12,7 @@ import type { FDTDProgressInfo } from "../../engine/wasm";
 import {
   FDTDRunAbortedError,
   SNYDER_FDTD_PRESET,
+  type FDTDEngineChoice,
   type FDTDSimulationResult,
 } from "../../engine/fdtd";
 
@@ -35,6 +38,8 @@ function fmt(value: number | null, digits: number, unit: string): string {
 
 export function FdtdPanel() {
   const [steps, setSteps] = useState(SNYDER_FDTD_PRESET.steps);
+  const [engine, setEngine] = useState<FDTDEngineChoice>("auto");
+  const webgpuAvailable = typeof navigator !== "undefined" && "gpu" in navigator;
   const [run, setRun] = useState<PanelRun>({ status: "idle" });
   const cancelRequestedRef = useRef(false);
 
@@ -44,7 +49,7 @@ export function FdtdPanel() {
     const startedAt = performance.now();
     try {
       const result = await runBrowserFDTD(
-        { ...SNYDER_FDTD_PRESET, steps },
+        { ...SNYDER_FDTD_PRESET, steps, engine },
         (progress) => {
           setRun((prev) =>
             prev.status === "running" ? { status: "running", progress } : prev,
@@ -62,7 +67,7 @@ export function FdtdPanel() {
         message: error instanceof Error ? error.message : String(error),
       });
     }
-  }, [steps]);
+  }, [steps, engine]);
 
   const cancel = useCallback(() => {
     cancelRequestedRef.current = true;
@@ -75,17 +80,21 @@ export function FdtdPanel() {
     <section className="rounded-lg border border-border bg-surface p-4 mb-6">
       <div className="flex flex-wrap items-baseline justify-between gap-2 mb-1">
         <h2 className="text-lg font-semibold text-text-primary">FDTD — Snyder patch</h2>
-        <span className="text-xs font-medium text-text-secondary">fdtd-wasm</span>
+        <span className="text-xs font-medium text-text-secondary">
+          {run.status === "done" ? run.result.engine : "fdtd"}
+        </span>
       </div>
       <p className="text-xs text-text-secondary mb-3">
         Time-domain solve of the Snyder preset (28.2084 × 37.5789 mm patch on
         1.575 mm FR-4, εr 4.4) in your browser,{" "}
         {SNYDER_FDTD_PRESET.f_start_mhz}–{SNYDER_FDTD_PRESET.f_stop_mhz} MHz.
-        HFSS reference: 2437 MHz, 50 Ω, 54 MHz bandwidth. CPU WASM path
-        (slice 1): roughly 3 steps/s at this mesh, so the default
-        30,000-step record takes hours — lower the step count for a quick
-        look, and treat short-record results as approximate. The WebGPU
-        driver (slice 3) is the interactive path.
+        HFSS reference: 2437 MHz, 50 Ω, 54 MHz bandwidth.{" "}
+        {engine === "webgpu" || (engine === "auto" && webgpuAvailable)
+          ? "WebGPU stepping is the interactive path — the full 30,000-step record runs in seconds to minutes on a discrete GPU."
+          : "CPU WASM stepping runs at roughly 3 steps/s at this mesh, so the default 30,000-step record takes hours — lower the step count for a quick look, and treat short-record results as approximate."}
+        {engine === "auto" && !webgpuAvailable
+          ? " This browser does not expose WebGPU, so Auto falls back to the CPU path."
+          : ""}
       </p>
 
       <div className="flex flex-wrap items-center gap-3">
@@ -100,6 +109,19 @@ export function FdtdPanel() {
             disabled={running}
             className="w-28 bg-surface border border-border rounded px-2 py-1 text-sm text-text-primary"
           />
+        </label>
+        <label className="text-sm text-text-secondary flex items-center gap-2">
+          Engine
+          <select
+            value={engine}
+            onChange={(event) => setEngine(event.target.value as FDTDEngineChoice)}
+            disabled={running}
+            className="bg-surface border border-border rounded px-2 py-1 text-sm text-text-primary"
+          >
+            <option value="auto">Auto</option>
+            <option value="webgpu">WebGPU</option>
+            <option value="wasm">CPU WASM</option>
+          </select>
         </label>
         <button
           type="button"

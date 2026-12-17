@@ -31,7 +31,19 @@ export interface FDTDPatchConfig {
   probe_y_mm: number;
 }
 
+/**
+ * Which stepping engine runs the record. "auto" (the default) uses
+ * WebGPU when the browser exposes it and the CPU WASM session
+ * otherwise; the result's `engine` says which one actually ran.
+ * "webgpu" requires WebGPU and fails clearly without it — an
+ * attempted WebGPU run that fails is never silently replaced by a
+ * CPU run. Consumed by the worker; not sent to the Rust module.
+ */
+export type FDTDEngineChoice = "auto" | "webgpu" | "wasm";
+
 export interface FDTDSimulationRequest {
+  /** Stepping engine selection; defaults to "auto". */
+  engine?: FDTDEngineChoice;
   /** Named preset understood by the Rust module (e.g. "snyder"). */
   preset?: string;
   /** Explicit patch geometry; overrides/complements the preset. */
@@ -54,7 +66,8 @@ export interface FDTDFrequencyPoint {
 }
 
 export interface FDTDSimulationResult {
-  engine: "fdtd-wasm";
+  /** Engine that actually stepped the record. */
+  engine: "fdtd-wasm" | "fdtd-webgpu";
   points: FDTDFrequencyPoint[];
   resonant_frequency_mhz: number | null;
   rin_ohms: number | null;
@@ -119,7 +132,12 @@ export class FDTDRunAbortedError extends Error {
 
 /** Validate a request before it reaches the worker/native module. */
 export function validateFDTDRequest(request: FDTDSimulationRequest): void {
-  const { f_start_mhz, f_stop_mhz, n_freq, steps, cfl } = request;
+  const { engine, f_start_mhz, f_stop_mhz, n_freq, steps, cfl } = request;
+  if (engine !== undefined && engine !== "auto" && engine !== "webgpu" && engine !== "wasm") {
+    throw new Error(
+      `FDTD engine must be "auto", "webgpu" or "wasm", got ${JSON.stringify(engine)}`,
+    );
+  }
   if (![f_start_mhz, f_stop_mhz, n_freq, steps].every(Number.isFinite)) {
     throw new Error("FDTD sweep values must be finite");
   }

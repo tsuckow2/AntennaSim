@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { SNYDER_FDTD_PRESET, type FDTDSimulationRequest, type FDTDSimulationResult } from "../../fdtd";
+import {
+  SNYDER_FDTD_PRESET,
+  validateFDTDRequest,
+  type FDTDSimulationRequest,
+  type FDTDSimulationResult,
+} from "../../fdtd";
 import type { FDTDExports, FDTDWorkerMessage, FDTDWorkerResponse } from "../worker-fdtd";
+import { makeDescriptor, makeFakeGpu } from "./fdtd-gpu-fake";
 
 /**
  * Fake fdtd_solver.wasm exports: a bump allocator over a real
@@ -8,13 +14,26 @@ import type { FDTDExports, FDTDWorkerMessage, FDTDWorkerResponse } from "../work
  * a canned JSON result — enough to exercise the worker's session
  * driving without the real artifact.
  */
+interface FakeExportCalls {
+  stepCalls: number;
+  describeCalls: number;
+  importCalls: Array<{ nSteps: number; stride: number; record: Float32Array }>;
+}
+
 function makeFakeExports(options: {
   resultJson?: string;
   createFails?: boolean;
   stallAt?: number;
   lastError?: string;
-} = {}): { exports: FDTDExports; seenRequests: FDTDSimulationRequest[]; freedSessions: number[] } {
-  const memory = new WebAssembly.Memory({ initial: 1 });
+  /** JSON returned by fdtd_session_gpu_describe; absent = describe fails. */
+  gpuDescriptorJson?: string;
+} = {}): {
+  exports: FDTDExports;
+  seenRequests: FDTDSimulationRequest[];
+  freedSessions: number[];
+  calls: FakeExportCalls;
+} {
+  const memory = new WebAssembly.Memory({ initial: 8 });
   let bump = 1024;
   const alloc = (len: number): number => {
     const ptr = bump;
@@ -24,8 +43,10 @@ function makeFakeExports(options: {
   };
   const seenRequests: FDTDSimulationRequest[] = [];
   const freedSessions: number[] = [];
+  const calls: FakeExportCalls = { stepCalls: 0, describeCalls: 0, importCalls: [] };
   let done = 0;
   let total = 0;
+  let importedProbe = false;
   const errorBytes = new TextEncoder().encode(options.lastError ?? "");
 
   const exports: FDTDExports = {
@@ -42,13 +63,31 @@ function makeFakeExports(options: {
       return 7;
     },
     fdtd_session_step: (_handle, n) => {
+      calls.stepCalls++;
       done = Math.min(total, done + n, options.stallAt ?? Number.POSITIVE_INFINITY);
       return done;
     },
     fdtd_session_total: () => total,
+    fdtd_session_gpu_describe: (_handle, outPtr, outLenPtr) => {
+      calls.describeCalls++;
+      if (!options.gpuDescriptorJson) return 1;
+      const bytes = new TextEncoder().encode(options.gpuDescriptorJson);
+      const ptr = alloc(bytes.byteLength);
+      new Uint8Array(memory.buffer).set(bytes, ptr);
+      const view = new DataView(memory.buffer);
+      view.setUint32(outPtr, ptr, true);
+      view.setUint32(outLenPtr, bytes.byteLength, true);
+      return 0;
+    },
+    fdtd_session_import_probe: (_handle, ptr, nSteps, stride) => {
+      const record = new Float32Array(memory.buffer, ptr, nSteps * stride).slice();
+      calls.importCalls.push({ nSteps, stride, record });
+      importedProbe = true;
+      return 0;
+    },
     fdtd_session_result: (_handle, outPtr, outLenPtr) => {
       const result: FDTDSimulationResult = {
-        engine: "fdtd-wasm",
+        engine: importedProbe ? "fdtd-webgpu" : "fdtd-wasm",
         points: [{ frequency_mhz: 2437, impedance_real_ohms: 50, impedance_imag_ohms: 0, s11_db: -30 }],
         resonant_frequency_mhz: 2437,
         rin_ohms: 50,
@@ -77,7 +116,7 @@ function makeFakeExports(options: {
       return copied;
     },
   };
-  return { exports, seenRequests, freedSessions };
+  return { exports, seenRequests, freedSessions, calls };
 }
 
 describe("worker-fdtd session driving (fake module)", () => {
@@ -206,5 +245,124 @@ describe("worker-fdtd message protocol", () => {
     expect(terminal.stage).toBe("validating");
     expect(terminal.message).toContain("steps");
     expect(fetched).toBe(false);
+  });
+});
+
+describe("worker-fdtd engine selection (fake module + fake GPU)", () => {
+  beforeEach(() => {
+    vi.resetModules();
+    vi.stubGlobal("self", {
+      postMessage: () => undefined,
+      onmessage: null,
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const totalSteps = 10;
+  const recordData = Float32Array.from({ length: 4 * totalSteps }, (_, i) => i + 0.25);
+
+  function gpuFakeExports() {
+    const descriptor = makeDescriptor({ nx: 16, ny: 16, nz: 8, totalSteps });
+    return makeFakeExports({ gpuDescriptorJson: JSON.stringify(descriptor) });
+  }
+
+  it("auto with WebGPU present steps on the GPU and imports the record", async () => {
+    const { solveFDTDWithModule } = await import("../worker-fdtd");
+    const { exports, seenRequests, freedSessions, calls } = gpuFakeExports();
+    const { gpu, device } = makeFakeGpu({ recordData });
+    const progress: Array<[number, number, string]> = [];
+    const request = { ...SNYDER_FDTD_PRESET, steps: totalSteps, engine: "auto" as const };
+
+    const result = await solveFDTDWithModule(
+      exports,
+      request,
+      (done, total, stage) => progress.push([done, total, stage]),
+      gpu,
+    );
+
+    expect(result.engine).toBe("fdtd-webgpu");
+    expect(calls.describeCalls).toBe(1);
+    expect(calls.stepCalls).toBe(0);
+    expect(calls.importCalls).toEqual([{ nSteps: totalSteps, stride: 4, record: recordData }]);
+    expect(device.dispatches).toHaveLength(totalSteps * 24);
+    expect(device.destroyed).toBe(true);
+    expect(progress).toEqual([[0, totalSteps, "solving"], [totalSteps, totalSteps, "solving"]]);
+    // The engine choice is worker-level: Rust never sees it.
+    expect(seenRequests).toHaveLength(1);
+    expect(seenRequests[0]).not.toHaveProperty("engine");
+    expect(freedSessions).toEqual([7]);
+  });
+
+  it("auto without WebGPU steps on the CPU, labelled fdtd-wasm", async () => {
+    const { solveFDTDWithModule } = await import("../worker-fdtd");
+    const { exports, calls } = gpuFakeExports();
+    const result = await solveFDTDWithModule(
+      exports,
+      { ...SNYDER_FDTD_PRESET, steps: totalSteps },
+      () => undefined,
+      undefined,
+    );
+    expect(result.engine).toBe("fdtd-wasm");
+    expect(calls.describeCalls).toBe(0);
+    expect(calls.stepCalls).toBeGreaterThan(0);
+  });
+
+  it("wasm choice ignores an available GPU", async () => {
+    const { solveFDTDWithModule } = await import("../worker-fdtd");
+    const { exports, calls } = gpuFakeExports();
+    const { gpu } = makeFakeGpu({ recordData });
+    const result = await solveFDTDWithModule(
+      exports,
+      { ...SNYDER_FDTD_PRESET, steps: totalSteps, engine: "wasm" },
+      () => undefined,
+      gpu,
+    );
+    expect(result.engine).toBe("fdtd-wasm");
+    expect(calls.describeCalls).toBe(0);
+  });
+
+  it("webgpu without navigator.gpu is a clear error, no session created", async () => {
+    const { solveFDTDWithModule } = await import("../worker-fdtd");
+    const { exports, seenRequests } = gpuFakeExports();
+    await expect(
+      solveFDTDWithModule(
+        exports,
+        { ...SNYDER_FDTD_PRESET, steps: totalSteps, engine: "webgpu" },
+        () => undefined,
+        undefined,
+      ),
+    ).rejects.toThrow(/"webgpu" was requested but WebGPU \(navigator\.gpu\) is not available/);
+    expect(seenRequests).toEqual([]);
+  });
+
+  it("auto with a failing GPU errors instead of substituting the CPU", async () => {
+    const { solveFDTDWithModule } = await import("../worker-fdtd");
+    const { exports, calls } = gpuFakeExports();
+    const { gpu } = makeFakeGpu({ adapterNull: true });
+    await expect(
+      solveFDTDWithModule(
+        exports,
+        { ...SNYDER_FDTD_PRESET, steps: totalSteps, engine: "auto" },
+        () => undefined,
+        gpu,
+      ),
+    ).rejects.toThrow(/FDTD WebGPU run failed: WebGPU is present but no adapter/);
+    expect(calls.stepCalls).toBe(0);
+    expect(calls.importCalls).toEqual([]);
+  });
+
+  it("validateFDTDRequest rejects an unknown engine", () => {
+    expect(() =>
+      validateFDTDRequest({
+        ...SNYDER_FDTD_PRESET,
+        engine: "cuda" as never,
+      }),
+    ).toThrow(/engine must be "auto", "webgpu" or "wasm"/);
+    expect(() =>
+      validateFDTDRequest({ ...SNYDER_FDTD_PRESET, engine: "webgpu" }),
+    ).not.toThrow();
   });
 });

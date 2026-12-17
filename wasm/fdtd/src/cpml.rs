@@ -418,7 +418,55 @@ pub struct PmlFaceData {
     pub psi_t: Vec<Vec<f32>>,
 }
 
+/// Borrowing view of one PML face's grading coefficients and ψ
+/// state, for external backends that read the arrays in place (e.g.
+/// the WebGPU driver uploading straight out of WASM linear memory)
+/// instead of cloning them via [`Cpml::snapshot`] — which also
+/// clones the M-PML tangential ψ state the correction-form GPU
+/// kernels never read.
+pub struct PmlFaceRef<'a> {
+    pub axis: u8,
+    pub lo: bool,
+    pub npml: usize,
+    /// Transverse face dimensions.
+    pub n1: usize,
+    pub n2: usize,
+    pub b_e: &'a [f32],
+    pub a_e: &'a [f32],
+    pub b_h: &'a [f32],
+    pub a_h: &'a [f32],
+    pub kinv: &'a [f32],
+    pub psi_a: &'a [f32],
+    pub psi_b: &'a [f32],
+    pub psi_c: &'a [f32],
+    pub psi_d: &'a [f32],
+}
+
 impl Cpml {
+    /// Borrow all six faces' coefficients and ψ arrays (in face
+    /// order xlo, xhi, ylo, yhi, zlo, zhi) without cloning.
+    pub fn face_refs(&self) -> Vec<PmlFaceRef<'_>> {
+        self.faces
+            .iter()
+            .map(|f| PmlFaceRef {
+                axis: f.axis,
+                lo: f.lo,
+                npml: f.npml,
+                n1: f.n1,
+                n2: f.n2,
+                b_e: &f.b_e,
+                a_e: &f.a_e,
+                b_h: &f.b_h,
+                a_h: &f.a_h,
+                kinv: &f.kinv,
+                psi_a: &f.psi_a,
+                psi_b: &f.psi_b,
+                psi_c: &f.psi_c,
+                psi_d: &f.psi_d,
+            })
+            .collect()
+    }
+
     /// Clone all six faces' coefficients and ψ arrays (in face order
     /// xlo, xhi, ylo, yhi, zlo, zhi) for upload to an external backend.
     pub fn snapshot(&self) -> Vec<PmlFaceData> {

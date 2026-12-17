@@ -15,6 +15,12 @@
 //! status = fdtd_session_result(handle, out_ptr, out_len_ptr)
 //!          // 0 = JSON response (or {"error": ...}) written to a
 //!          // fresh alloc the host frees with fdtd_solver_free
+//! status = fdtd_session_gpu_describe(handle, out_ptr, out_len_ptr)
+//!          // same out-slot convention; JSON WebGPU descriptor
+//!          // (or {"error": ...}) for a fresh, unstepped session
+//! status = fdtd_session_import_probe(handle, ptr, n_steps, stride)
+//!          // 0 = GPU probe record (n_steps × stride f32, ch0 = V,
+//!          // ch1 = I) imported; -1 on error (last-error buffer)
 //! fdtd_session_free(handle)
 //! ```
 //!
@@ -285,6 +291,17 @@ pub extern "C" fn fdtd_session_result(
             error_json(&e)
         }
     };
+    write_out_bytes(&bytes, out_ptr, out_len_ptr)
+}
+
+/// Copy `bytes` into a fresh [`fdtd_solver_alloc`] buffer and write
+/// its pointer/length to the `u32` out-slots (host copies out, then
+/// frees with [`fdtd_solver_free`]). Returns 0, or -2 on allocation
+/// failure. Callers validate the out-slots are non-null first.
+///
+/// # Safety
+/// `out_ptr` / `out_len_ptr` must be writable `u32` slots.
+fn write_out_bytes(bytes: &[u8], out_ptr: *mut u32, out_len_ptr: *mut u32) -> i32 {
     let ptr = fdtd_solver_alloc(bytes.len());
     if ptr.is_null() {
         return -2; // host-visible OOM marker; no response buffer
@@ -295,6 +312,109 @@ pub extern "C" fn fdtd_session_result(
         out_len_ptr.write(bytes.len() as u32);
     }
     0
+}
+
+/// Serialize the session's WebGPU descriptor as JSON (see
+/// [`Session::gpu_descriptor_json`]): the descriptor object for a
+/// fresh, unstepped session, or `{"error": "..."}` when the session
+/// cannot be driven on the GPU. Same out-slot and return
+/// conventions as [`fdtd_session_result`]: 0 when a buffer was
+/// written, -1 on null out-slots, -2 on allocation failure.
+///
+/// # Safety
+/// `handle` must be a live handle from [`fdtd_session_create`];
+/// `out_ptr` / `out_len_ptr` must be writable `u32` slots.
+#[no_mangle]
+pub extern "C" fn fdtd_session_gpu_describe(
+    handle: *mut c_void,
+    out_ptr: *mut u32,
+    out_len_ptr: *mut u32,
+) -> i32 {
+    install_panic_hook();
+    if out_ptr.is_null() || out_len_ptr.is_null() {
+        set_last_error("null out-slot pointer");
+        return -1;
+    }
+    let outcome =
+        std::panic::catch_unwind(AssertUnwindSafe(|| match unsafe { session_mut(handle) } {
+            Some(session) => session.gpu_descriptor_json().map(String::into_bytes),
+            None => Err("null session handle".to_string()),
+        }));
+    let bytes = match outcome {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(e)) => {
+            set_last_error(&e);
+            error_json(&e)
+        }
+        Err(_) => {
+            let e = if LAST_ERROR_LEN.load(Ordering::SeqCst) == 0 {
+                "solver panicked during gpu describe".to_string()
+            } else {
+                last_error_string()
+            };
+            error_json(&e)
+        }
+    };
+    write_out_bytes(&bytes, out_ptr, out_len_ptr)
+}
+
+/// Import a WebGPU probe record into the session (see
+/// [`Session::import_probe`]): `n_steps` samples of `stride` f32
+/// channels at `ptr`, channel 0 = terminal voltage, channel 1 =
+/// terminal current. Returns 0 on success, -1 on error (message in
+/// the last-error buffer). A later [`fdtd_session_result`] then
+/// reports engine `"fdtd-webgpu"` with `steps = n_steps`.
+///
+/// # Safety
+/// `handle` must be a live handle from [`fdtd_session_create`];
+/// `ptr` must point to `n_steps * stride` readable f32 values.
+#[no_mangle]
+pub extern "C" fn fdtd_session_import_probe(
+    handle: *mut c_void,
+    ptr: *const f32,
+    n_steps: u32,
+    stride: u32,
+) -> i32 {
+    install_panic_hook();
+    let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let session = match unsafe { session_mut(handle) } {
+            Some(session) => session,
+            None => return Err("null session handle".to_string()),
+        };
+        if ptr.is_null() {
+            return Err("null probe record pointer".to_string());
+        }
+        if stride < 2 {
+            return Err(format!(
+                "import_probe: stride must be >= 2 (v, i channels), got {stride}"
+            ));
+        }
+        if n_steps as usize > session.total_steps() {
+            return Err(format!(
+                "import_probe: {n_steps} samples exceeds the requested {} steps",
+                session.total_steps()
+            ));
+        }
+        let len = (n_steps as usize)
+            .checked_mul(stride as usize)
+            .ok_or_else(|| "import_probe: n_steps * stride overflows usize".to_string())?;
+        let record = unsafe { std::slice::from_raw_parts(ptr, len) };
+        session.import_probe(record, stride as usize)?;
+        Ok(())
+    }));
+    match outcome {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => {
+            set_last_error(&e);
+            -1
+        }
+        Err(_) => {
+            if LAST_ERROR_LEN.load(Ordering::SeqCst) == 0 {
+                set_last_error("solver panicked during import probe");
+            }
+            -1
+        }
+    }
 }
 
 fn error_json(message: &str) -> Vec<u8> {
@@ -381,6 +501,91 @@ mod tests {
             fdtd_session_result(handle, std::ptr::null_mut(), &mut out_len),
             -1
         );
+        fdtd_session_free(handle);
+
+        // WebGPU ABI: describe a fresh session, import a stride-4
+        // probe record, then read the result back. (Same u32
+        // out-slot caveat as above: content checks are 32-bit
+        // only; the JSON shapes are covered via api::Session.)
+        let handle = fdtd_session_create(req.as_ptr(), req.len());
+        assert!(!handle.is_null(), "create failed: {}", last_error());
+        let (mut out_ptr, mut out_len) = (0u32, 0u32);
+        assert_eq!(
+            fdtd_session_gpu_describe(handle, &mut out_ptr, &mut out_len),
+            0
+        );
+        assert!(out_len > 0);
+        #[cfg(target_pointer_width = "32")]
+        {
+            let bytes =
+                unsafe { std::slice::from_raw_parts(out_ptr as *const u8, out_len as usize) };
+            let json: serde_json::Value = serde_json::from_slice(bytes).expect("json");
+            assert_eq!(json["version"], 1);
+            assert_eq!(json["nx"], 255);
+            assert_eq!(json["buffers"].as_array().expect("buffers").len(), 78);
+            fdtd_solver_free(out_ptr as *mut u8);
+        }
+        assert_eq!(
+            fdtd_session_gpu_describe(handle, std::ptr::null_mut(), &mut out_len),
+            -1
+        );
+
+        // Import validation: null record, stride < 2, too many
+        // samples, null handle — all -1 with a last-error message.
+        let record: Vec<f32> = (0..5)
+            .flat_map(|m| [0.01 * m as f32, 0.001 * m as f32, 0.0, 0.0])
+            .collect();
+        assert_eq!(
+            fdtd_session_import_probe(handle, std::ptr::null(), 5, 4),
+            -1
+        );
+        assert!(
+            last_error().contains("null probe record"),
+            "{}",
+            last_error()
+        );
+        assert_eq!(fdtd_session_import_probe(handle, record.as_ptr(), 5, 1), -1);
+        assert!(last_error().contains("stride"), "{}", last_error());
+        assert_eq!(
+            fdtd_session_import_probe(handle, record.as_ptr(), 11, 4),
+            -1
+        );
+        assert!(last_error().contains("exceeds"), "{}", last_error());
+        assert_eq!(
+            fdtd_session_import_probe(std::ptr::null_mut(), record.as_ptr(), 5, 4),
+            -1
+        );
+
+        // Happy-path import: 5 of the 10 requested steps.
+        assert_eq!(fdtd_session_import_probe(handle, record.as_ptr(), 5, 4), 0);
+        let (mut out_ptr, mut out_len) = (0u32, 0u32);
+        assert_eq!(fdtd_session_result(handle, &mut out_ptr, &mut out_len), 0);
+        assert!(out_len > 0);
+        #[cfg(target_pointer_width = "32")]
+        {
+            let bytes =
+                unsafe { std::slice::from_raw_parts(out_ptr as *const u8, out_len as usize) };
+            let json: serde_json::Value = serde_json::from_slice(bytes).expect("json");
+            assert_eq!(json["engine"], "fdtd-webgpu");
+            assert_eq!(json["steps"], 5);
+            fdtd_solver_free(out_ptr as *mut u8);
+        }
+        // Describing after the import (steps_done = 5) yields the
+        // {"error": ...} form, still status 0 like result.
+        assert_eq!(
+            fdtd_session_gpu_describe(handle, &mut out_ptr, &mut out_len),
+            0
+        );
+        assert!(out_len > 0);
+        assert!(last_error().contains("already stepped"), "{}", last_error());
+        #[cfg(target_pointer_width = "32")]
+        {
+            let bytes =
+                unsafe { std::slice::from_raw_parts(out_ptr as *const u8, out_len as usize) };
+            let json: serde_json::Value = serde_json::from_slice(bytes).expect("json");
+            assert!(json["error"].as_str().unwrap().contains("already stepped"));
+            fdtd_solver_free(out_ptr as *mut u8);
+        }
         fdtd_session_free(handle);
     }
 

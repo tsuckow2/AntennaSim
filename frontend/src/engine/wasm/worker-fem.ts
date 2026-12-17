@@ -1,4 +1,4 @@
-import { buildFEMMesh, FEM_ATTR_PORT_NEGATIVE, FEM_ATTR_PORT_POSITIVE } from "../mesh";
+import { buildFEMMesh, estimateFEMTetCount, FEM_ATTR_PORT_NEGATIVE, FEM_ATTR_PORT_POSITIVE } from "../mesh";
 import { adaptFEMFrequencyData, buildFEMCoaxRunConfig, buildFEMFrequencies, HCURL_CAPABILITIES, identifyFEMResonance, selectFEMPort, type FEMPointStatus, type FEMSimulationRequest, type FEMSimulationResult } from "../fem";
 import type { HcurlMtPackage, HcurlSolverModule } from "./hcurl-module";
 import { HCURL_ABI_VERSION, packHcurlPointRequest, unpackHcurlFarFieldBlob, unpackHcurlPointResponse } from "./hcurl-abi";
@@ -23,7 +23,69 @@ export interface FEMWorkerError {
   generation: number;
   message: string;
   stage?: "validating" | "meshing" | "loading-native" | "assembly" | "solving";
-  code?: "unsupported_solver_abi" | "invalid_mesh" | "worker_failure";
+  code?: "unsupported_solver_abi" | "invalid_mesh" | "worker_failure" | "mesh_too_large" | "solver_out_of_memory";
+}
+
+/** Structured worker failure: the stage/code travel with the message. */
+export class FEMWorkerFailure extends Error {
+  readonly stage: NonNullable<FEMWorkerError["stage"]>;
+  readonly code: NonNullable<FEMWorkerError["code"]>;
+  constructor(message: string, stage: FEMWorkerFailure["stage"], code: FEMWorkerFailure["code"]) {
+    super(message);
+    this.name = "FEMWorkerFailure";
+    this.stage = stage;
+    this.code = code;
+  }
+}
+
+/**
+ * Browser tet budget, from measured solver memory: the old Snyder Quick
+ * mesh at 1,123,584 tets trapped on allocation failure at 2,804 MB of
+ * WASM memory, and the graded 194,580-tet mesh peaked at 617 MB heap in
+ * Node (~3.2 KB/tet at Quick size, fixed overhead included). The
+ * threaded build's shared memory caps at 1 GiB, so 250k tets (~800 MB)
+ * leaves headroom for the mesh arrays and JS heap; the classic
+ * single-threaded build can grow toward the wasm32 4 GiB cap, so it
+ * gets 500k (~1.6 GB).
+ */
+export function browserTetBudget(threadCount: number): number {
+  return threadCount > 1 ? 250_000 : 500_000;
+}
+
+/** Preflight rejection message, or null when the mesh fits the budget. */
+export function preflightTetCount(tetCount: number, threadCount: number): string | null {
+  const budget = browserTetBudget(threadCount);
+  if (tetCount <= budget) return null;
+  return (
+    `Mesh too large for this browser: ${tetCount.toLocaleString("en-US")} tetrahedra ` +
+    `exceeds the ${budget.toLocaleString("en-US")}-tet browser budget ` +
+    `(the solver needs roughly 3 KB per tet and would run out of memory). ` +
+    `Choose a coarser mesh — Quick is sized for the browser; finer meshes need a native run.`
+  );
+}
+
+/**
+ * Human message for a WASM trap during a solve point, or null when the
+ * error is not trap-like. A bare `unreachable` is what an allocation
+ * failure looks like from Rust/WASM; name the likely cause, the mesh
+ * size, and the remedy instead of surfacing the trap verbatim.
+ */
+export function describeSolverTrap(
+  error: unknown,
+  context: { tetCount: number; frequencyMhz: number; lastError?: string },
+): string | null {
+  const text = error instanceof Error ? error.message : String(error);
+  const trapLike =
+    (typeof WebAssembly !== "undefined" && error instanceof WebAssembly.RuntimeError) ||
+    /unreachable|out of memory|allocation failed|memory access out of bounds/i.test(text);
+  if (!trapLike) return null;
+  const detail = context.lastError?.trim();
+  return (
+    `Solver ran out of memory at ${context.frequencyMhz} MHz on a ` +
+    `${context.tetCount.toLocaleString("en-US")}-tet mesh — too large for this browser. ` +
+    `Choose a coarser mesh (Quick is sized for the browser).` +
+    (detail ? ` Solver detail: ${detail}` : "")
+  );
 }
 
 export interface FEMWorkerProgress {
@@ -151,6 +213,14 @@ async function loadNativeModule(): Promise<NativeLoadResult> {
   }
 }
 
+/** Wrap a meshing-stage error with its stage/code (boundary/port facet
+ * resolution is assembly, everything else meshing). */
+function meshFailure(error: unknown): FEMWorkerFailure {
+  if (error instanceof FEMWorkerFailure) return error;
+  const text = error instanceof Error ? error.message : String(error);
+  return new FEMWorkerFailure(text, text.includes("boundary/port") ? "assembly" : "meshing", "invalid_mesh");
+}
+
 function invokePoint(
   module: HcurlSolverModule,
   requestBytes: Uint8Array,
@@ -176,8 +246,6 @@ async function solve(
   const port = selectFEMPort(request);
   if (port.positive.every((value, axis) => value === port.negative[axis])) throw new Error("Port terminals must be distinct");
   const coaxConfig = buildFEMCoaxRunConfig(request);
-  onProgress(0, 0, "meshing");
-  const mesh = buildFEMMesh(request.model_ir, request.mesh_size_m, port);
   const frequencies = buildFEMFrequencies(request.start_mhz, request.stop_mhz, request.steps);
   const startedAt = performance.now();
   onProgress(0, frequencies.length, "loading-native");
@@ -185,16 +253,40 @@ async function solve(
   // Prefer the threaded native Rust H(curl) module, then the classic
   // single-threaded one. There is no TypeScript fallback: if neither WASM
   // module loads, fail loudly rather than silently solving with a
-  // divergent second implementation.
+  // divergent second implementation. Loading before meshing also tells
+  // the preflight which memory budget applies.
   const nativeLoad = await loadNativeModule();
   if (!nativeLoad.module) {
-    throw new Error(
+    throw new FEMWorkerFailure(
       `Native H(curl) solver failed to load (${nativeLoad.error}). ` +
       "FEM requires the Rust H(curl) WASM module; check that the wasm artifacts are deployed and the page is cross-origin isolated (COOP/COEP).",
+      "loading-native",
+      "unsupported_solver_abi",
     );
   }
   const module = nativeLoad.module;
   const threadCount = module.threadCount;
+
+  // Preflight the tet count from the axis planes alone, before building
+  // the mesh: an over-budget mesh (e.g. a Fine preset at millions of
+  // tets) must fail fast with a clear message, not trap mid-solve with
+  // a bare `unreachable` after minutes of allocation.
+  const meshOpts = request.mesh_air_grading ? { airGrading: {} } : undefined;
+  onProgress(0, frequencies.length, "meshing");
+  let tetCount: number;
+  try {
+    tetCount = estimateFEMTetCount(request.model_ir, request.mesh_size_m, port, meshOpts);
+  } catch (error) {
+    throw meshFailure(error);
+  }
+  const preflight = preflightTetCount(tetCount, threadCount);
+  if (preflight) throw new FEMWorkerFailure(preflight, "validating", "mesh_too_large");
+  let mesh: ReturnType<typeof buildFEMMesh>;
+  try {
+    mesh = buildFEMMesh(request.model_ir, request.mesh_size_m, port, meshOpts);
+  } catch (error) {
+    throw meshFailure(error);
+  }
 
   const toPoint = (
     frequencyMhz: number,
@@ -216,10 +308,6 @@ async function solve(
     swr: null,
   });
 
-  let points: ReturnType<typeof toPoint>[];
-  let engine: FEMSimulationResult["engine"];
-  let gainData: FEMSimulationResult["gain_data"];
-  let capabilities: FEMSimulationResult["capabilities"];
   const warnings = [...mesh.warnings];
   // Port attributes follow the positive-then-negative facet ordering.
   const portAttr = new Uint32Array(mesh.portPositiveFacets.length + mesh.portNegativeFacets.length);
@@ -262,7 +350,28 @@ async function solve(
     // leaves the card on the stale "Loading solver…" label for its whole
     // duration (the reported references Run hang).
     onProgress(pointIndex, frequencies.length, "solving");
-    const rsp = invokePoint(module, packed);
+    let rsp: ReturnType<typeof invokePoint>;
+    try {
+      rsp = invokePoint(module, packed);
+    } catch (error) {
+      // A WASM trap here is almost always allocation failure on an
+      // over-large mesh; consult the solver's error/panic buffer and
+      // surface a human message with the tet count, not `unreachable`.
+      let lastError = "";
+      try {
+        lastError = module.lastError();
+      } catch {
+        // The module may be unusable after a trap; the message stands alone.
+      }
+      const trap = describeSolverTrap(error, { tetCount, frequencyMhz, lastError });
+      if (trap) throw new FEMWorkerFailure(trap, "solving", "solver_out_of_memory");
+      const text = error instanceof Error ? error.message : String(error);
+      throw new FEMWorkerFailure(
+        lastError && !text.includes(lastError) ? `${text} (solver detail: ${lastError})` : text,
+        "solving",
+        "worker_failure",
+      );
+    }
     onProgress(pointIndex + 1, frequencies.length, "solving");
     let farField: ReturnType<typeof unpackHcurlFarFieldBlob> | null = null;
     if (rsp.fieldBlob) {
@@ -288,7 +397,7 @@ async function solve(
       frequencyMhz,
     };
   });
-  points = solved.map((s) => s.point);
+  const points = solved.map((s) => s.point);
   const patterns = solved.flatMap((s) => {
     const ff = s.farField;
     if (!ff || s.point.point_status !== "ok") return [];
@@ -308,8 +417,8 @@ async function solve(
       radiation_efficiency: ff.radiationEfficiency,
     }];
   });
-  engine = "hcurl-wasm";
-  gainData = patterns.length > 0
+  const engine: FEMSimulationResult["engine"] = "hcurl-wasm";
+  const gainData: FEMSimulationResult["gain_data"] = patterns.length > 0
     ? {
       available: true,
       points: patterns.map((p) => ({
@@ -325,7 +434,7 @@ async function solve(
       available: false,
       message: "Far-field computation was disabled or did not produce a pattern for this run.",
     };
-  capabilities = {
+  const capabilities: FEMSimulationResult["capabilities"] = {
     ...HCURL_CAPABILITIES,
     far_field: patterns.length > 0,
     gain: patterns.length > 0,
@@ -352,7 +461,9 @@ async function solve(
   };
 }
 
-self.onmessage = async (event: MessageEvent<FEMWorkerMessage>) => {
+// Guarded so the pure helpers above can be imported in Node tests; in
+// the worker `self` is the DedicatedWorkerGlobalScope.
+if (typeof self !== "undefined") self.onmessage = async (event: MessageEvent<FEMWorkerMessage>) => {
   const message = event.data;
   if (message.type !== "fem_simulate") return;
   const postProgress: FEMProgressCallback = (point_index, points_total, stage) =>
@@ -367,14 +478,22 @@ self.onmessage = async (event: MessageEvent<FEMWorkerMessage>) => {
   try {
     self.postMessage({ type: "success", id: message.id, generation: message.generation, result: await solve(message.request, postProgress) } satisfies FEMWorkerSuccess);
   } catch (error) {
-    const text = error instanceof Error ? error.message : String(error);
+    // Stage/code come from the structured failure, never guessed from the
+    // message text (the old heuristic labelled solve traps as "meshing").
+    const failure = error instanceof FEMWorkerFailure
+      ? error
+      : new FEMWorkerFailure(
+          error instanceof Error ? error.message : String(error),
+          "validating",
+          "worker_failure",
+        );
     self.postMessage({
       type: "error",
       id: message.id,
       generation: message.generation,
-      message: text,
-      stage: text.includes("Native H(curl) solver failed to load") || text.includes("fetch hcurl_solver") ? "loading-native" : (text.includes("boundary/port") ? "assembly" : "meshing"),
-      code: text.includes("Native H(curl) solver failed to load") || text.includes("fetch hcurl_solver") ? "unsupported_solver_abi" : "invalid_mesh",
+      message: failure.message,
+      stage: failure.stage,
+      code: failure.code,
     } satisfies FEMWorkerError);
   }
 };

@@ -542,11 +542,121 @@ export function prepareFEMMeshInputs(
  * The non-tensor mesher reuses this for the z axis only (z planes stay
  * global, per the round-16 §5 spec); x/y come from the footprint tiling.
  */
+/**
+ * Opt-in grading of far-field tensor intervals (browser-sized Quick
+ * meshes, 2026-12-17). Two interval classes subdivide geometrically from
+ * their fine end instead of uniformly at meshSizeM:
+ * - pure-air padding beyond the geometry (no solid box or sheet
+ *   footprint covers the interval), finest at the geometry face;
+ * - board margin beyond a feature sheet's footprint edge (the patch,
+ *   strictly inside the board; ground-plane sheets span it), finest at
+ *   the patch edge. This is what affords
+ *   keeping the substrate xy resolution at 2.5 mm on a 101.6 mm board:
+ *   uniform tensor planes refine the whole board slab, margins included.
+ * Intervals overlapping a feature footprint keep the uniform rule, so
+ * patch/feed resolution is unchanged. Absent this option the planes are
+ * exactly the pre-grading ones.
+ */
+export interface AirGradingOptions {
+  /** Interval growth factor away from the geometry (default 1.6). */
+  growth?: number;
+  /** Cap on a graded air interval (default 4 × meshSizeM). */
+  maxSizeM?: number;
+}
+
+/**
+ * Graded subdivision of one face-to-face interval [a, b] on an axis, or
+ * null when the interval keeps the uniform rule (it overlaps a feature
+ * sheet footprint, or neither/both ends are a fine end — e.g. an air gap
+ * between two boxes). Returns the interval's planes excluding b (the
+ * caller appends the final face), finest at the geometry/feature end.
+ */
+function gradedAirPlanes(
+  allBoxes: MeshedBox[],
+  sheets: MeshedSheet[],
+  axis: 0 | 1 | 2,
+  a: number,
+  b: number,
+  required: number,
+  meshSizeM: number,
+  grading: AirGradingOptions,
+): number[] | null {
+  const eps = COORD_SNAP_M;
+  const solidBoxes = allBoxes.filter((box) => box.id !== "airbox");
+  const coveredByBox = solidBoxes.some(
+    (box) => box.min[axis]! <= a + eps && box.max[axis]! >= b - eps,
+  );
+  const coveredBySheet = sheets.some((sheet) => {
+    if (sheet.uAxis === axis) return sheet.uMin <= a + eps && sheet.uMax >= b - eps;
+    if (sheet.vAxis === axis) return sheet.vMin <= a + eps && sheet.vMax >= b - eps;
+    return false;
+  });
+  const touchesGeometry = (x: number): boolean =>
+    solidBoxes.some((box) => Math.abs(box.min[axis]! - x) <= eps || Math.abs(box.max[axis]! - x) <= eps) ||
+    sheets.some((sheet) =>
+      (sheet.axis === axis && Math.abs(sheet.plane - x) <= eps) ||
+      (sheet.uAxis === axis && (Math.abs(sheet.uMin - x) <= eps || Math.abs(sheet.uMax - x) <= eps)) ||
+      (sheet.vAxis === axis && (Math.abs(sheet.vMin - x) <= eps || Math.abs(sheet.vMax - x) <= eps)),
+    );
+  let aInner: boolean;
+  let bInner: boolean;
+  if (!coveredByBox && !coveredBySheet) {
+    // Pure-air padding: fine end is the geometry face.
+    aInner = touchesGeometry(a);
+    bInner = touchesGeometry(b);
+  } else {
+    // Board margin: fine end is a feature sheet's footprint edge, and the
+    // interval must not overlap any feature footprint on this axis. A
+    // feature sheet (the patch) lies strictly inside the largest solid
+    // box extent on both in-plane axes; ground-plane sheets span the
+    // board (even after coax clipping splits them into pieces, every
+    // piece touches a board edge), so they are not features.
+    const isFeatureSheet = (sheet: MeshedSheet): boolean => {
+      const extent = (ax: 0 | 1 | 2): [number, number] => [
+        Math.min(...solidBoxes.map((box) => box.min[ax]!)),
+        Math.max(...solidBoxes.map((box) => box.max[ax]!)),
+      ];
+      const [uLo, uHi] = extent(sheet.uAxis);
+      const [vLo, vHi] = extent(sheet.vAxis);
+      return sheet.uMin > uLo + eps && sheet.uMax < uHi - eps && sheet.vMin > vLo + eps && sheet.vMax < vHi - eps;
+    };
+    const featureRanges: [number, number][] = [];
+    for (const sheet of sheets) {
+      if (!isFeatureSheet(sheet)) continue;
+      if (sheet.uAxis === axis) featureRanges.push([sheet.uMin, sheet.uMax]);
+      if (sheet.vAxis === axis) featureRanges.push([sheet.vMin, sheet.vMax]);
+    }
+    if (featureRanges.length === 0) return null;
+    const overlapsFeature = featureRanges.some(([lo, hi]) => lo < b - eps && hi > a + eps);
+    if (overlapsFeature) return null;
+    const touchesFeatureEdge = (x: number): boolean =>
+      featureRanges.some(([lo, hi]) => Math.abs(lo - x) <= eps || Math.abs(hi - x) <= eps);
+    aInner = touchesFeatureEdge(a);
+    bInner = touchesFeatureEdge(b);
+  }
+  if (aInner === bInner) return null;
+  const growth = grading.growth ?? 1.6;
+  const maxSize = grading.maxSizeM ?? 4 * meshSizeM;
+  // Walk from the geometry end outward with growing intervals; the last
+  // interval absorbs the remainder (at most ~1.5× the current size).
+  const offsets: number[] = [0];
+  let size = required;
+  let covered = 0;
+  const span = b - a;
+  while (span - covered > 1.5 * size) {
+    covered += size;
+    offsets.push(covered);
+    size = Math.min(size * growth, maxSize);
+  }
+  return aInner ? offsets.map((o) => a + o) : offsets.map((o) => b - o).reverse();
+}
+
 export function computeTensorPlanes(
   allBoxes: MeshedBox[],
   sheets: MeshedSheet[],
   effectiveHints: MeshHint[],
   meshSizeM: number,
+  airGrading?: AirGradingOptions,
 ): number[][] {
   // Tensor-product grid: planes snapped to every box face, then subdivided so
   // no interval exceeds the requested size (or an applicable mesh hint).
@@ -582,6 +692,11 @@ export function computeTensorPlanes(
           const axisSize = hint.max_size_by_axis_m?.[axisName[axis]] ?? hint.max_size_m;
           required = Math.min(required, axisSize);
         }
+      }
+      const graded = airGrading ? gradedAirPlanes(allBoxes, sheets, axis, a, b, required, meshSizeM, airGrading) : null;
+      if (graded) {
+        axisPlanes.push(...graded);
+        continue;
       }
       const count = Math.max(1, Math.ceil((b - a) / required - 1e-9));
       for (let k = 0; k < count; k += 1) axisPlanes.push(a + ((b - a) * k) / count);
@@ -1054,10 +1169,33 @@ export function finishFEMMesh(input: FinishMeshInputs): FEMMeshArtifact {
   };
 }
 
-export function buildFEMMesh(ir: ModelIR, meshSizeM: number, port?: FEMPortTerminals): FEMMeshArtifact {
+/**
+ * Exact tet count buildFEMMesh would produce (6 tets per tensor cell),
+ * from the axis planes alone — no vertex/tet/facet allocation. Lets the
+ * worker preflight a mesh against the browser memory budget before
+ * building it (a multi-million-tet mesh can exhaust the JS heap in the
+ * facet inventory before the solver ever runs).
+ */
+export function estimateFEMTetCount(
+  ir: ModelIR,
+  meshSizeM: number,
+  port?: FEMPortTerminals,
+  opts?: { airGrading?: AirGradingOptions },
+): number {
+  const prepared = prepareFEMMeshInputs(ir, meshSizeM, port);
+  const planes = computeTensorPlanes(prepared.allBoxes, prepared.sheets, prepared.effectiveHints, meshSizeM, opts?.airGrading);
+  return 6 * (planes[0]!.length - 1) * (planes[1]!.length - 1) * (planes[2]!.length - 1);
+}
+
+export function buildFEMMesh(
+  ir: ModelIR,
+  meshSizeM: number,
+  port?: FEMPortTerminals,
+  opts?: { airGrading?: AirGradingOptions },
+): FEMMeshArtifact {
   const prepared = prepareFEMMeshInputs(ir, meshSizeM, port);
   const { boxes, sheets, effectiveHints } = prepared;
-  const planes = computeTensorPlanes(prepared.allBoxes, sheets, effectiveHints, meshSizeM);
+  const planes = computeTensorPlanes(prepared.allBoxes, sheets, effectiveHints, meshSizeM, opts?.airGrading);
 
   const nx = planes[0]!.length - 1;
   const ny = planes[1]!.length - 1;

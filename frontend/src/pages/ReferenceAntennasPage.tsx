@@ -193,6 +193,31 @@ export function ReferenceAntennasPage() {
         }));
         return;
       }
+      // A mesh preset may carry DSL parameter overrides (Quick coarsens
+      // the substrate xy hint); rebuild the IR with them for this run.
+      // The card picture keeps the default-parameter model.
+      let runIr: ModelIR = ir;
+      if (mesh.dslParams && entry.dslSource) {
+        const paramValue = latest.current.paramById[entry.id];
+        const rebuilt = await executeParametricScript(entry.dslSource, {
+          ...entry.dslParams,
+          ...(entry.paramSelect && paramValue !== undefined
+            ? { [entry.paramSelect.key]: paramValue }
+            : {}),
+          ...mesh.dslParams,
+        });
+        if (!rebuilt.ir) {
+          setRunById((prev) => ({
+            ...prev,
+            [entry.id]: {
+              status: "error",
+              message: rebuilt.diagnostics[0]?.message ?? "Model failed to build for this mesh preset",
+            },
+          }));
+          return;
+        }
+        runIr = rebuilt.ir;
+      }
       try {
         validateFEMSweep(entry.sweepBand.startMhz, entry.sweepBand.stopMhz, mesh.steps);
       } catch (error) {
@@ -209,11 +234,12 @@ export function ReferenceAntennasPage() {
       try {
         const result = await runBrowserFEM(
           {
-            model_ir: ir,
+            model_ir: runIr,
             start_mhz: entry.sweepBand.startMhz,
             stop_mhz: entry.sweepBand.stopMhz,
             steps: mesh.steps,
             mesh_size_m: mesh.meshSizeM,
+            mesh_air_grading: mesh.airGrading,
             reference_impedance_ohms: 50,
             far_field: { enabled: false },
           },
@@ -307,8 +333,11 @@ export function ReferenceAntennasPage() {
               {numbered.length} numbered antennas from the 2.4 GHz literature-validation
               report, plus {additional.length} tracked extras. Each modeled card renders
               the live model — the same DSL geometry the solver meshes — and runs it
-              in your browser. Quick mesh is the default; finer meshes are opt-in per
-              card. Run-all queues the modeled cards sequentially, never in parallel.
+              in your browser. Quick mesh is the default and is sized for the
+              browser; finer meshes are opt-in per card and may exceed the
+              browser memory budget (the run then says so instead of failing
+              obscurely). Run-all queues the modeled cards sequentially, never
+              in parallel.
             </p>
           </div>
 

@@ -40,6 +40,13 @@ export type FDTDShaderModuleKey = (typeof FDTD_SHADER_MODULES)[number][0];
 /** One declared `@group(0) @binding(n) var<...>` in the WGSL. */
 export interface FDTDShaderDecl {
   binding: number;
+  /**
+   * Bind group after renumbering (see BINDING_GROUP): the group the
+   * declaration carries in the extracted WGSL, which is what the
+   * WebGPU driver's layouts must use. gpu.rs itself declares group 0
+   * for everything.
+   */
+  group: number;
   kind: string;
   rw: boolean;
 }
@@ -114,8 +121,17 @@ function parseDecls(src: string): Record<string, FDTDShaderDecl> {
   const decl: Record<string, FDTDShaderDecl> = {};
   const re = /@group\(\d+\) @binding\((\d+)\) var<(\w+)(?:,\s*(\w+))?> (\w+):/g;
   for (const m of src.matchAll(re)) {
+    const binding = Number(m[1]);
+    const group = BINDING_GROUP[binding];
+    if (group === undefined) {
+      throw new Error(
+        `gpu.rs WGSL uses @binding(${binding}), which has no bind-group class; ` +
+          `classify it in fdtd-shader-extract.ts (and webgpu-bench/build/gen_shaders.py)`,
+      );
+    }
     decl[m[4] as string] = {
-      binding: Number(m[1]),
+      binding,
+      group,
       kind: m[2] as string,
       rw: m[3] === "read_write",
     };
@@ -257,7 +273,7 @@ export function renderGeneratedShadersModule(
   lines.push(
     "};",
     "",
-    "/** Declared WGSL variables: name -> binding/kind/access. */",
+    "/** Declared WGSL variables: name -> binding/group/kind/access. */",
     `export const FDTD_SHADER_DECL: Record<string, FDTDShaderDecl> = ${JSON.stringify(decl)};`,
     "",
     "/** Per-entry-point declared-variable usage, for minimal bind-group layouts. */",

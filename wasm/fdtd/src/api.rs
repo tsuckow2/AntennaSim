@@ -10,7 +10,7 @@
 //!            patch?: { sub_hx_mm, sub_hy_mm, sub_h_mm, eps_r, tand,
 //!                      patch_l_mm, patch_w_mm, probe_x_mm, probe_y_mm },
 //!            f_start_mhz, f_stop_mhz, n_freq, steps, cfl? }
-//! response { engine: "fdtd-wasm",
+//! response { engine: "fdtd-wasm" | "fdtd-webgpu",
 //!            points: [{ frequency_mhz, impedance_real_ohms,
 //!                       impedance_imag_ohms, s11_db }],
 //!            resonant_frequency_mhz, rin_ohms, s11min_db,
@@ -137,6 +137,11 @@ pub struct Session {
     freqs_mhz: Vec<f64>,
     cells: u64,
     dt_s: f64,
+    /// Engine label reported by [`Session::finish`]: `"fdtd-wasm"`
+    /// for the CPU stepper, `"fdtd-webgpu"` once a GPU-produced
+    /// probe record has been imported via
+    /// [`Session::import_probe`].
+    engine: &'static str,
 }
 
 impl Session {
@@ -209,6 +214,7 @@ impl Session {
             freqs_mhz,
             cells,
             dt_s: dt as f64,
+            engine: "fdtd-wasm",
         })
     }
 
@@ -229,6 +235,250 @@ impl Session {
     /// Steps run so far.
     pub fn steps_done(&self) -> usize {
         self.sim.steps_done()
+    }
+
+    /// Import a probe record produced outside the CPU stepper (the
+    /// WebGPU driver): `record` is `n` interleaved samples of
+    /// `stride` f32 channels each, channel 0 = terminal voltage,
+    /// channel 1 = terminal current, any further channels ignored
+    /// (the GPU record is 4-wide). Replaces the probe series, sets
+    /// the step clock to `n`, and labels the session
+    /// `"fdtd-webgpu"` for [`Session::finish`]. Returns `n`.
+    pub fn import_probe(&mut self, record: &[f32], stride: usize) -> Result<usize, String> {
+        if stride < 2 {
+            return Err(format!(
+                "import_probe: stride must be >= 2 (v, i channels), got {stride}"
+            ));
+        }
+        if record.len() % stride != 0 {
+            return Err(format!(
+                "import_probe: record length {} is not a multiple of stride {stride}",
+                record.len()
+            ));
+        }
+        let n = record.len() / stride;
+        if n > self.total_steps {
+            return Err(format!(
+                "import_probe: {n} samples exceeds the requested {} steps",
+                self.total_steps
+            ));
+        }
+        let mut v = Vec::with_capacity(n);
+        let mut i = Vec::with_capacity(n);
+        for sample in record.chunks_exact(stride) {
+            v.push(sample[0]);
+            i.push(sample[1]);
+        }
+        self.sim.probe.import_series(v, i);
+        self.sim.restore_clock(n);
+        self.engine = "fdtd-webgpu";
+        Ok(n)
+    }
+
+    /// JSON descriptor for the WebGPU driver (slice 3): everything
+    /// the host needs to upload this session's initial state into
+    /// GPU buffers and dispatch the extracted WGSL kernels —
+    /// grid dims, the 32-word `GpuParams` uniform as u32 bit
+    /// patterns (mirroring `gpu.rs`'s `try_new` fill), the six
+    /// CPML faces with their coeff/psi word bases, and one entry
+    /// per source array in WASM linear memory (`ptr`/`len` in
+    /// elements; coeff/psi entries carry `offset_words` into the
+    /// packed GPU coeff/psi buffers, packed per face as
+    /// `[b_e|a_e|b_h|a_h|kinv]` / `[psi_a|psi_b|psi_c|psi_d]`
+    /// exactly as `gpu.rs` packs them). Field and psi entries are
+    /// `zero_initial` (the host may zero-fill instead of copying);
+    /// that is only sound before any stepping, so a stepped
+    /// session is an error, as are the solver configurations the
+    /// WGSL kernels do not implement (ADE/M-PML/tangential CPML,
+    /// thin wire, prescribed source tables) and a feed on the
+    /// domain edge (the tight-loop indices would underflow).
+    pub fn gpu_descriptor_json(&self) -> Result<String, String> {
+        let sim = &self.sim;
+        if sim.steps_done() != 0 {
+            return Err(format!(
+                "gpu descriptor: session already stepped ({} of {} steps done); \
+                 describe a fresh session",
+                sim.steps_done(),
+                self.total_steps
+            ));
+        }
+        if sim.cpml.ade_enabled() {
+            return Err(
+                "gpu descriptor: ADE CPML form is not supported by the WebGPU kernels".into(),
+            );
+        }
+        let (mpml_ratio, mpml_ratio_z) = sim.cpml.mpml_ratios();
+        if mpml_ratio != 0.0 || mpml_ratio_z != 0.0 {
+            return Err(format!(
+                "gpu descriptor: M-PML ratios ({mpml_ratio}, {mpml_ratio_z}) are not \
+                 supported by the WebGPU kernels"
+            ));
+        }
+        if sim.cpml.tangential_ratio() != 0.0 {
+            return Err(format!(
+                "gpu descriptor: tangential CPML ratio {} is not supported by the \
+                 WebGPU kernels",
+                sim.cpml.tangential_ratio()
+            ));
+        }
+        if sim.thin_wire.is_some() {
+            return Err("gpu descriptor: thin wire is not supported by the WebGPU driver".into());
+        }
+        if sim.vs_table.is_some() {
+            return Err(
+                "gpu descriptor: prescribed vs_table is not supported by the WebGPU kernels".into(),
+            );
+        }
+        if sim.i_table.is_some() {
+            return Err(
+                "gpu descriptor: prescribed i_table is not supported by the WebGPU kernels".into(),
+            );
+        }
+        let feed = &sim.feed;
+        if feed.src_i < 1 || feed.src_j < 1 {
+            return Err(format!(
+                "gpu descriptor: feed cell ({}, {}) is on the domain edge; the \
+                 tight-loop indices need src_i, src_j >= 1",
+                feed.src_i, feed.src_j
+            ));
+        }
+
+        let g = &sim.grid;
+        let (nx, ny, nz) = (g.nx, g.ny, g.nz);
+        let dt = sim.dt;
+        // Same formula as gpu.rs try_new.
+        let mu0 = 4.0e-7 * std::f32::consts::PI;
+        let (src_v0, src_t0, src_tau) = sim.source.params();
+        let params_words: [u32; 32] = [
+            nx as u32,
+            ny as u32,
+            nz as u32,
+            sim.hard_source as u32,
+            g.dxc[0].to_bits(),
+            g.dyc[0].to_bits(),
+            g.dzc[0].to_bits(),
+            dt.to_bits(),
+            (dt / mu0).to_bits(),
+            (1.0 / g.dxc[0]).to_bits(),
+            (1.0 / g.dyc[0]).to_bits(),
+            (1.0 / g.dzc[0]).to_bits(),
+            sim.rsource.rs.to_bits(),
+            g.ez_idx(feed.src_i, feed.src_j, feed.src_k) as u32,
+            0, // has_wire (gated above)
+            sim.port_span.max(1) as u32,
+            g.hx_idx(feed.src_i, feed.src_j - 1, feed.src_k) as u32,
+            g.hx_idx(feed.src_i, feed.src_j, feed.src_k) as u32,
+            g.hy_idx(feed.src_i - 1, feed.src_j, feed.src_k) as u32,
+            g.hy_idx(feed.src_i, feed.src_j, feed.src_k) as u32,
+            0,                // wire_ez_base
+            (nx * ny) as u32, // wire_ez_stride
+            0,                // wire_nseg
+            0,                // wire_nnodes
+            0,                // wire_top_pec
+            0.0f32.to_bits(), // wire_dt_over_l
+            1.0f32.to_bits(), // wire_cap
+            0.0f32.to_bits(), // wire_deposit
+            src_v0.to_bits(),
+            src_t0.to_bits(),
+            src_tau.to_bits(),
+            0, // wire_feed
+        ];
+
+        let face_refs = sim.cpml.face_refs();
+        let mut faces = Vec::with_capacity(face_refs.len());
+        let mut coeff_buffers = Vec::with_capacity(face_refs.len() * 5);
+        let mut psi_buffers = Vec::with_capacity(face_refs.len() * 4);
+        let (mut coeff_base, mut psi_base) = (0usize, 0usize);
+        for f in &face_refs {
+            faces.push(GpuFace {
+                axis: f.axis,
+                lo: f.lo,
+                npml: f.npml,
+                n1: f.n1,
+                n2: f.n2,
+                psi_base,
+                coeff_base,
+            });
+            for (part, coeff) in [f.b_e, f.a_e, f.b_h, f.a_h, f.kinv].into_iter().enumerate() {
+                coeff_buffers.push(gpu_buffer(
+                    "coeff",
+                    coeff,
+                    "f32",
+                    coeff_base + part * f.npml,
+                    false,
+                ));
+            }
+            for (part, psi) in [f.psi_a, f.psi_b, f.psi_c, f.psi_d].into_iter().enumerate() {
+                psi_buffers.push(gpu_buffer(
+                    "psi",
+                    psi,
+                    "f32",
+                    psi_base + part * f.npml * f.n1 * f.n2,
+                    true,
+                ));
+            }
+            coeff_base += 5 * f.npml;
+            psi_base += 4 * f.npml * f.n1 * f.n2;
+        }
+
+        let mut buffers = Vec::with_capacity(78);
+        for (name, field) in [
+            ("ex", &g.ex),
+            ("ey", &g.ey),
+            ("ez", &g.ez),
+            ("hx", &g.hx),
+            ("hy", &g.hy),
+            ("hz", &g.hz),
+        ] {
+            buffers.push(gpu_buffer(name, field, "f32", 0, true));
+        }
+        for (name, coeff) in [
+            ("ca_x", &sim.mat.ca_x),
+            ("ca_y", &sim.mat.ca_y),
+            ("ca_z", &sim.mat.ca_z),
+            ("cb_x", &sim.mat.cb_x),
+            ("cb_y", &sim.mat.cb_y),
+            ("cb_z", &sim.mat.cb_z),
+        ] {
+            buffers.push(gpu_buffer(name, coeff, "f32", 0, false));
+        }
+        for (name, pec) in [
+            ("pec_x", &sim.mat.pec_x),
+            ("pec_y", &sim.mat.pec_y),
+            ("pec_z", &sim.mat.pec_z),
+        ] {
+            buffers.push(gpu_buffer(name, pec, "u8", 0, false));
+        }
+        buffers.extend(coeff_buffers);
+        buffers.extend(psi_buffers);
+        for (name, graded) in [
+            ("dzc", &g.dzc),
+            ("idzc", &g.idzc),
+            ("idzn", &g.idzn),
+            ("dxc", &g.dxc),
+            ("idxc", &g.idxc),
+            ("idxn", &g.idxn),
+            ("dyc", &g.dyc),
+            ("idyc", &g.idyc),
+            ("idyn", &g.idyn),
+        ] {
+            buffers.push(gpu_buffer(name, graded, "f32", 0, false));
+        }
+
+        let descriptor = GpuDescriptor {
+            version: 1,
+            nx,
+            ny,
+            nz,
+            total_steps: self.total_steps,
+            dt_s: self.dt_s,
+            cells: self.cells,
+            params_words,
+            faces,
+            buffers,
+        };
+        serde_json::to_string(&descriptor)
+            .map_err(|e| format!("gpu descriptor serialization failed: {e}"))
     }
 
     /// DFT the recorded (V, I) series and summarize. Callable at any
@@ -272,7 +522,7 @@ impl Session {
         }
         let summary = summarize(&self.freqs_mhz, &zin, &s11_db);
         Response {
-            engine: "fdtd-wasm",
+            engine: self.engine,
             points,
             resonant_frequency_mhz: summary.resonant_frequency_mhz,
             rin_ohms: summary.rin_ohms,
@@ -283,6 +533,66 @@ impl Session {
             steps: self.sim.steps_done(),
             dt_s: self.dt_s,
         }
+    }
+}
+
+/// WebGPU driver descriptor (see [`Session::gpu_descriptor_json`]).
+#[derive(Serialize)]
+struct GpuDescriptor {
+    version: u32,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    total_steps: usize,
+    dt_s: f64,
+    cells: u64,
+    params_words: [u32; 32],
+    faces: Vec<GpuFace>,
+    buffers: Vec<GpuBuffer>,
+}
+
+/// One CPML face in the descriptor; `psi_base` / `coeff_base` are
+/// f32-word offsets into the packed GPU psi / coeff buffers.
+#[derive(Serialize)]
+struct GpuFace {
+    axis: u8,
+    lo: bool,
+    npml: usize,
+    n1: usize,
+    n2: usize,
+    psi_base: usize,
+    coeff_base: usize,
+}
+
+/// One source array in WASM linear memory: `ptr` is the element
+/// pointer, `len` the element count, `elem` `"f32"` or `"u8"`.
+/// `offset_words` is the destination word offset for the packed
+/// coeff/psi buffers (0 for whole-buffer uploads); `zero_initial`
+/// marks arrays known to be all-zero at describe time.
+#[derive(Serialize)]
+struct GpuBuffer {
+    name: &'static str,
+    ptr: usize,
+    len: usize,
+    elem: &'static str,
+    offset_words: usize,
+    zero_initial: bool,
+}
+
+fn gpu_buffer<T>(
+    name: &'static str,
+    data: &[T],
+    elem: &'static str,
+    offset_words: usize,
+    zero_initial: bool,
+) -> GpuBuffer {
+    GpuBuffer {
+        name,
+        ptr: data.as_ptr() as usize,
+        len: data.len(),
+        elem,
+        offset_words,
+        zero_initial,
     }
 }
 
@@ -636,6 +946,233 @@ mod tests {
         let mut req = snyder_request(10);
         req.cfl = Some(1.5);
         assert!(Session::new(&req).is_err());
+    }
+
+    #[test]
+    fn gpu_descriptor_snyder_shape_and_gating() {
+        let mut session = Session::new(&snyder_request(10)).expect("session");
+        let json: serde_json::Value =
+            serde_json::from_str(&session.gpu_descriptor_json().expect("descriptor"))
+                .expect("json");
+        assert_eq!(json["version"], 1);
+        assert_eq!(json["nx"], 255);
+        assert_eq!(json["ny"], 282);
+        assert_eq!(json["nz"], 88);
+        assert_eq!(json["total_steps"], 10);
+        assert_eq!(json["cells"], 255 * 282 * 88);
+        assert!((json["dt_s"].as_f64().unwrap() - session.dt_s).abs() < 1e-20);
+
+        // Params words mirror GpuParams (gpu.rs try_new fill).
+        let words: Vec<u64> = json["params_words"]
+            .as_array()
+            .expect("params_words")
+            .iter()
+            .map(|w| w.as_u64().expect("u32 word"))
+            .collect();
+        assert_eq!(words.len(), 32);
+        assert_eq!(&words[0..4], &[255, 282, 88, 0]); // nx, ny, nz, hard_src
+        assert_eq!(words[4], session.sim.grid.dxc[0].to_bits() as u64);
+        assert_eq!(words[7], session.sim.dt.to_bits() as u64);
+        let mu0 = 4.0e-7 * std::f32::consts::PI;
+        assert_eq!(words[8], (session.sim.dt / mu0).to_bits() as u64); // ch
+        assert_eq!(words[12], 50.0f32.to_bits() as u64); // rs
+        let feed = &session.sim.feed;
+        assert_eq!(
+            words[13],
+            session.sim.grid.ez_idx(feed.src_i, feed.src_j, feed.src_k) as u64
+        );
+        assert_eq!(words[14], 0); // has_wire
+        assert_eq!(words[15], 1); // port_span
+        assert_eq!(words[21], 255 * 282); // wire_ez_stride
+        assert_eq!(words[26], 1.0f32.to_bits() as u64); // wire_cap
+        assert!(f32::from_bits(words[30] as u32) > 0.0); // src_tau
+        assert_eq!(words[31], 0); // wire_feed
+
+        // Six faces, xlo..zhi, with the packed coeff/psi bases.
+        let faces = json["faces"].as_array().expect("faces");
+        assert_eq!(faces.len(), 6);
+        let expect_faces = [
+            (0, true, 282, 88, 0, 0),
+            (0, false, 282, 88, 1_191_168, 60),
+            (1, true, 255, 88, 2_382_336, 120),
+            (1, false, 255, 88, 3_459_456, 180),
+            (2, true, 255, 282, 4_536_576, 240),
+            (2, false, 255, 282, 7_988_256, 300),
+        ];
+        for (face, &(axis, lo, n1, n2, psi_base, coeff_base)) in
+            faces.iter().zip(expect_faces.iter())
+        {
+            assert_eq!(face["axis"], axis);
+            assert_eq!(face["lo"], lo);
+            assert_eq!(face["npml"], 12);
+            assert_eq!(face["n1"], n1);
+            assert_eq!(face["n2"], n2);
+            assert_eq!(face["psi_base"], psi_base);
+            assert_eq!(face["coeff_base"], coeff_base);
+        }
+
+        // Buffers: 6 fields + 6 ca/cb + 3 pec + 30 coeff + 24 psi
+        // + 9 graded, in contract order.
+        let buffers = json["buffers"].as_array().expect("buffers");
+        assert_eq!(buffers.len(), 78);
+        let names: Vec<&str> = buffers
+            .iter()
+            .map(|b| b["name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(
+            &names[0..15],
+            &[
+                "ex", "ey", "ez", "hx", "hy", "hz", "ca_x", "ca_y", "ca_z", "cb_x", "cb_y", "cb_z",
+                "pec_x", "pec_y", "pec_z"
+            ]
+        );
+        assert!(names[15..45].iter().all(|&n| n == "coeff"));
+        assert!(names[45..69].iter().all(|&n| n == "psi"));
+        assert_eq!(
+            &names[69..78],
+            &["dzc", "idzc", "idzn", "dxc", "idxc", "idxn", "dyc", "idyc", "idyn"]
+        );
+        fn buf<'a>(buffers: &'a [serde_json::Value], name: &str) -> &'a serde_json::Value {
+            buffers
+                .iter()
+                .find(|b| b["name"] == name)
+                .unwrap_or_else(|| panic!("no buffer {name}"))
+        }
+        assert_eq!(buf(buffers, "ca_x")["len"], 6_352_896);
+        assert_eq!(buf(buffers, "ex")["len"], 6_352_896);
+        assert_eq!(buf(buffers, "pec_z")["len"], 6_399_990);
+        assert_eq!(buf(buffers, "pec_z")["elem"], "u8");
+        assert_eq!(buf(buffers, "ez")["len"], 6_399_990);
+        for (name, len) in [
+            ("dzc", 88),
+            ("idzc", 88),
+            ("idzn", 89),
+            ("dxc", 255),
+            ("idxc", 255),
+            ("idxn", 256),
+            ("dyc", 282),
+            ("idyc", 282),
+            ("idyn", 283),
+        ] {
+            assert_eq!(buf(buffers, name)["len"], len, "{name}");
+            assert_eq!(buf(buffers, name)["elem"], "f32", "{name}");
+            assert_eq!(buf(buffers, name)["zero_initial"], false, "{name}");
+            assert_eq!(buf(buffers, name)["offset_words"], 0, "{name}");
+        }
+        // Pointers are the live arrays' element pointers.
+        assert_eq!(
+            buf(buffers, "ex")["ptr"].as_u64().unwrap(),
+            session.sim.grid.ex.as_ptr() as u64
+        );
+        assert_eq!(
+            buf(buffers, "pec_z")["ptr"].as_u64().unwrap(),
+            session.sim.mat.pec_z.as_ptr() as u64
+        );
+        let face_refs = session.sim.cpml.face_refs();
+        assert_eq!(
+            buffers[15]["ptr"].as_u64().unwrap(),
+            face_refs[0].b_e.as_ptr() as u64
+        );
+        assert_eq!(
+            buffers[45]["ptr"].as_u64().unwrap(),
+            face_refs[0].psi_a.as_ptr() as u64
+        );
+        // zero_initial only on fields and psi.
+        for (idx, b) in buffers.iter().enumerate() {
+            let expect_zero = idx < 6 || (45..69).contains(&idx);
+            assert_eq!(b["zero_initial"], expect_zero, "buffer {idx} {}", b["name"]);
+            if !(15..69).contains(&idx) {
+                assert_eq!(b["offset_words"], 0, "buffer {idx}");
+            }
+            assert!(b["ptr"].as_u64().unwrap() != 0, "buffer {idx}");
+        }
+        // Coeff offsets run 0, 12, ..., 348 (face-major, 5×npml per
+        // face); psi offsets follow each face's base + part·area.
+        let coeff_offsets: Vec<u64> = buffers[15..45]
+            .iter()
+            .map(|b| b["offset_words"].as_u64().unwrap())
+            .collect();
+        assert_eq!(coeff_offsets, (0..30).map(|k| k * 12).collect::<Vec<u64>>());
+        assert!(buffers[15..45].iter().all(|b| b["len"] == 12));
+        let mut expect_psi_offsets = Vec::new();
+        for &(base, area) in &[
+            (0u64, 297_792u64),
+            (1_191_168, 297_792),
+            (2_382_336, 269_280),
+            (3_459_456, 269_280),
+            (4_536_576, 862_920),
+            (7_988_256, 862_920),
+        ] {
+            for part in 0..4 {
+                expect_psi_offsets.push(base + part * area);
+            }
+        }
+        let psi_offsets: Vec<u64> = buffers[45..69]
+            .iter()
+            .map(|b| b["offset_words"].as_u64().unwrap())
+            .collect();
+        assert_eq!(psi_offsets, expect_psi_offsets);
+
+        // Gating: once stepped, the zero-initial field/psi uploads
+        // would be wrong, so describing is an error.
+        assert_eq!(session.step_chunk(1), (1, 10));
+        let err = session.gpu_descriptor_json().expect_err("stepped");
+        assert!(err.contains("already stepped"), "{err}");
+    }
+
+    #[test]
+    fn import_probe_matches_cpu_run() {
+        // CPU-run a session, then import its (V, I) series as a
+        // stride-4 GPU-style record (junk in channels 2/3) into a
+        // fresh session: finish() must reproduce the CPU response
+        // bit-for-bit, labelled fdtd-webgpu.
+        let mut cpu = Session::new(&snyder_request(50)).expect("cpu session");
+        assert_eq!(cpu.step_chunk(50), (50, 50));
+        let cpu_resp = cpu.finish();
+        assert_eq!(cpu_resp.engine, "fdtd-wasm");
+        let (v, i) = cpu.sim.probe.series();
+        assert_eq!(v.len(), 50);
+        let mut record = Vec::with_capacity(50 * 4);
+        for m in 0..50 {
+            record.extend_from_slice(&[v[m], i[m], 999.0, -999.0]);
+        }
+        drop(cpu);
+
+        let mut gpu = Session::new(&snyder_request(50)).expect("gpu session");
+        assert!(gpu.import_probe(&record, 1).is_err(), "stride < 2");
+        assert!(
+            gpu.import_probe(&record[..record.len() - 1], 4).is_err(),
+            "length not a multiple of stride"
+        );
+        assert!(
+            gpu.import_probe(&vec![0.0f32; 51 * 2], 2).is_err(),
+            "more samples than total steps"
+        );
+        assert_eq!(gpu.import_probe(&record, 4).expect("import"), 50);
+        assert_eq!(gpu.steps_done(), 50);
+
+        let resp = gpu.finish();
+        assert_eq!(resp.engine, "fdtd-webgpu");
+        assert_eq!(resp.steps, 50);
+        assert_eq!(resp.points.len(), cpu_resp.points.len());
+        for (a, b) in resp.points.iter().zip(cpu_resp.points.iter()) {
+            assert_eq!(a.frequency_mhz.to_bits(), b.frequency_mhz.to_bits());
+            assert_eq!(
+                a.impedance_real_ohms.to_bits(),
+                b.impedance_real_ohms.to_bits()
+            );
+            assert_eq!(
+                a.impedance_imag_ohms.to_bits(),
+                b.impedance_imag_ohms.to_bits()
+            );
+            assert_eq!(a.s11_db.to_bits(), b.s11_db.to_bits());
+            assert!(a.impedance_real_ohms.is_finite());
+            assert!(a.s11_db.is_finite());
+        }
+        assert_eq!(resp.s11min_db.to_bits(), cpu_resp.s11min_db.to_bits());
+        assert_eq!(resp.tail_ratio.to_bits(), cpu_resp.tail_ratio.to_bits());
+        assert_eq!(resp.resonant_frequency_mhz, cpu_resp.resonant_frequency_mhz);
+        assert_eq!(resp.bandwidth_mhz, cpu_resp.bandwidth_mhz);
     }
 
     #[test]

@@ -10,13 +10,29 @@
  *
  * There is no fallback solver: if the WASM module fails to load, the
  * run fails with a clear loading-native error.
+ *
+ * Engine selection (request.engine, default "auto"): "wasm" steps
+ * the session on the CPU; "webgpu" requires navigator.gpu and steps
+ * on the GPU via fdtd-gpu.ts (Rust describes the buffers, the driver
+ * dispatches, Rust extracts the DFT from the returned record);
+ * "auto" uses WebGPU when present and the CPU otherwise, labelled by
+ * result.engine. A WebGPU run that is attempted and fails is a clear
+ * error — never a silent CPU substitution.
  */
 
 import {
   validateFDTDRequest,
+  type FDTDEngineChoice,
   type FDTDSimulationRequest,
   type FDTDSimulationResult,
 } from "../fdtd";
+import {
+  acquireFdtdGpuDevice,
+  parseFdtdGpuDescriptor,
+  runFdtdWebGPU,
+  type FDTDGpuDescriptor,
+  type GpuLike,
+} from "./fdtd-gpu";
 
 export type FDTDStage = "validating" | "loading-native" | "solving";
 
@@ -63,6 +79,21 @@ export interface FDTDExports {
   /** Advance up to n steps; returns total steps completed so far. */
   fdtd_session_step(handle: number, n: number): number;
   fdtd_session_total(handle: number): number;
+  /**
+   * Writes the GPU descriptor JSON ptr/len as u32s at
+   * outPtr/outLenPtr; returns 0 on success (see last_error).
+   */
+  fdtd_session_gpu_describe(handle: number, outPtr: number, outLenPtr: number): number;
+  /**
+   * Import a GPU-stepped probe record (nSteps rows of `stride` f32
+   * at ptr) for DFT extraction; returns 0 on success.
+   */
+  fdtd_session_import_probe(
+    handle: number,
+    ptr: number,
+    nSteps: number,
+    stride: number,
+  ): number;
   /** Writes result ptr/len as u32s at outPtr/outLenPtr. */
   fdtd_session_result(handle: number, outPtr: number, outLenPtr: number): number;
   fdtd_session_free(handle: number): void;
@@ -90,6 +121,8 @@ const REQUIRED_EXPORTS = [
   "fdtd_session_create",
   "fdtd_session_step",
   "fdtd_session_total",
+  "fdtd_session_gpu_describe",
+  "fdtd_session_import_probe",
   "fdtd_session_result",
   "fdtd_session_free",
   "fdtd_solver_last_error_len",
@@ -203,18 +236,13 @@ function lastError(exports: FDTDExports): string {
 type FDTDProgressCallback = (stepsDone: number, stepsTotal: number, stage: FDTDStage) => void;
 
 /**
- * Drive one session on an instantiated module: create from the JSON
- * request, step in chunks (yielding between chunks so progress posts
- * flush), then read the JSON result. Exported for unit tests, which
- * drive it with a fake module instead of the real artifact.
+ * Create a session from the JSON request. The engine choice is a
+ * worker-level concern and is stripped before the request reaches
+ * Rust, whose request schema does not know it.
  */
-export async function runFDTDSession(
-  exports: FDTDExports,
-  request: FDTDSimulationRequest,
-  onProgress: FDTDProgressCallback,
-  chunkSteps: number = FDTD_CHUNK_STEPS,
-): Promise<FDTDSimulationResult> {
-  const requestBytes = new TextEncoder().encode(JSON.stringify(request));
+function createSession(exports: FDTDExports, request: FDTDSimulationRequest): number {
+  const { engine: _engine, ...rustRequest } = request;
+  const requestBytes = new TextEncoder().encode(JSON.stringify(rustRequest));
   const reqPtr = exports.fdtd_solver_alloc(requestBytes.byteLength);
   if (!reqPtr) {
     throw new FDTDStagedError("solving", "FDTD solver failed to allocate the request buffer");
@@ -233,7 +261,86 @@ export async function runFDTDSession(
       `FDTD solver failed to create a session${detail ? `: ${detail}` : ""}`,
     );
   }
+  return handle;
+}
 
+/** Read a ptr/len JSON string out of the module via an FFI call. */
+function readJsonViaSlots(
+  exports: FDTDExports,
+  what: string,
+  call: (outPtr: number, outLenPtr: number) => number,
+): unknown {
+  const outSlotsPtr = exports.fdtd_solver_alloc(8);
+  if (!outSlotsPtr) {
+    throw new FDTDStagedError("solving", `FDTD solver failed to allocate the ${what} slots`);
+  }
+  let ptr = 0;
+  let len = 0;
+  let code = 0;
+  try {
+    code = call(outSlotsPtr, outSlotsPtr + 4);
+    const view = new DataView(exports.memory.buffer);
+    ptr = view.getUint32(outSlotsPtr, true);
+    len = view.getUint32(outSlotsPtr + 4, true);
+  } finally {
+    exports.fdtd_solver_free(outSlotsPtr);
+  }
+  if (!ptr || !len) {
+    const detail = lastError(exports);
+    throw new FDTDStagedError(
+      "solving",
+      `FDTD solver returned no ${what} (code ${code})${detail ? `: ${detail}` : ""}`,
+    );
+  }
+  let text: string;
+  try {
+    const bytes = new Uint8Array(exports.memory.buffer, ptr, len);
+    text = new TextDecoder().decode(bytes.slice());
+  } finally {
+    exports.fdtd_solver_free(ptr);
+  }
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new FDTDStagedError("solving", `FDTD solver returned a non-JSON ${what}`);
+  }
+}
+
+/** Read and validate the session's JSON result. */
+function readSessionResult(
+  exports: FDTDExports,
+  handle: number,
+): FDTDSimulationResult {
+  const parsed = readJsonViaSlots(exports, "result", (outPtr, outLenPtr) =>
+    exports.fdtd_session_result(handle, outPtr, outLenPtr),
+  );
+  if (parsed !== null && typeof parsed === "object" && "error" in parsed) {
+    const message = (parsed as { error: unknown }).error;
+    throw new FDTDStagedError(
+      "solving",
+      `FDTD solver error: ${typeof message === "string" ? message : JSON.stringify(message)}`,
+    );
+  }
+  const result = parsed as FDTDSimulationResult;
+  if (!result || !Array.isArray(result.points)) {
+    throw new FDTDStagedError("solving", "FDTD solver result is missing its points array");
+  }
+  return result;
+}
+
+/**
+ * Drive one session on the CPU: create from the JSON request, step
+ * in chunks (yielding between chunks so progress posts flush), then
+ * read the JSON result. Exported for unit tests, which drive it
+ * with a fake module instead of the real artifact.
+ */
+export async function runFDTDSession(
+  exports: FDTDExports,
+  request: FDTDSimulationRequest,
+  onProgress: FDTDProgressCallback,
+  chunkSteps: number = FDTD_CHUNK_STEPS,
+): Promise<FDTDSimulationResult> {
+  const handle = createSession(exports, request);
   try {
     const total = exports.fdtd_session_total(handle) || request.steps;
     let done = 0;
@@ -255,57 +362,147 @@ export async function runFDTDSession(
       }
     }
 
-    const outSlotsPtr = exports.fdtd_solver_alloc(8);
-    if (!outSlotsPtr) {
-      throw new FDTDStagedError("solving", "FDTD solver failed to allocate the result slots");
-    }
-    let resultPtr = 0;
-    let resultLen = 0;
-    let resultCode = 0;
+    return readSessionResult(exports, handle);
+  } finally {
+    exports.fdtd_session_free(handle);
+  }
+}
+
+/** Steps per GPU chunk between progress posts. */
+export const FDTD_GPU_CHUNK_STEPS = 64;
+
+/**
+ * Drive one session on the GPU: Rust describes the buffers, the
+ * WebGPU driver steps the record, Rust extracts the DFT from it.
+ * Exported for unit tests (fake module + fake GPU). Any failure is
+ * a solving-stage error; there is no CPU substitution here.
+ */
+export async function runFDTDWebGPUSession(
+  exports: FDTDExports,
+  request: FDTDSimulationRequest,
+  onProgress: FDTDProgressCallback,
+  gpu: GpuLike,
+  chunkSteps: number = FDTD_GPU_CHUNK_STEPS,
+): Promise<FDTDSimulationResult> {
+  const handle = createSession(exports, request);
+  try {
+    let descriptor: FDTDGpuDescriptor;
     try {
-      resultCode = exports.fdtd_session_result(handle, outSlotsPtr, outSlotsPtr + 4);
-      const view = new DataView(exports.memory.buffer);
-      resultPtr = view.getUint32(outSlotsPtr, true);
-      resultLen = view.getUint32(outSlotsPtr + 4, true);
-    } finally {
-      exports.fdtd_solver_free(outSlotsPtr);
+      const parsed = readJsonViaSlots(exports, "GPU descriptor", (outPtr, outLenPtr) =>
+        exports.fdtd_session_gpu_describe(handle, outPtr, outLenPtr),
+      );
+      descriptor = parseFdtdGpuDescriptor(parsed);
+    } catch (error) {
+      if (error instanceof FDTDStagedError) throw error;
+      throw new FDTDStagedError(
+        "solving",
+        `FDTD WebGPU setup failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
-    if (!resultPtr || !resultLen) {
+
+    let record: Float32Array;
+    let device: Awaited<ReturnType<typeof acquireFdtdGpuDevice>> | undefined;
+    try {
+      device = await acquireFdtdGpuDevice(gpu, descriptor);
+      record = await runFdtdWebGPU(
+        device,
+        descriptor,
+        // Views are re-derived from memory.buffer at each call: WASM
+        // memory growth detaches earlier views, and the driver calls
+        // this immediately before the matching writeBuffer.
+        (entry) =>
+          entry.elem === "f32"
+            ? new Float32Array(exports.memory.buffer, entry.ptr, entry.len)
+            : new Uint8Array(exports.memory.buffer, entry.ptr, entry.len),
+        {
+          chunkSteps,
+          onProgress: (done, total) => onProgress(done, total, "solving"),
+        },
+      );
+    } catch (error) {
+      throw new FDTDStagedError(
+        "solving",
+        `FDTD WebGPU run failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    } finally {
+      device?.destroy?.();
+    }
+
+    const recordPtr = exports.fdtd_solver_alloc(record.byteLength);
+    if (!recordPtr) {
+      throw new FDTDStagedError(
+        "solving",
+        "FDTD solver failed to allocate the probe record buffer",
+      );
+    }
+    let importCode: number;
+    try {
+      new Float32Array(exports.memory.buffer, recordPtr, record.length).set(record);
+      importCode = exports.fdtd_session_import_probe(
+        handle,
+        recordPtr,
+        descriptor.total_steps,
+        4,
+      );
+    } finally {
+      exports.fdtd_solver_free(recordPtr);
+    }
+    if (importCode !== 0) {
       const detail = lastError(exports);
       throw new FDTDStagedError(
         "solving",
-        `FDTD solver returned no result (code ${resultCode})${detail ? `: ${detail}` : ""}`,
+        `FDTD solver rejected the GPU probe record (code ${importCode})${detail ? `: ${detail}` : ""}`,
       );
     }
-    let text: string;
-    try {
-      const bytes = new Uint8Array(exports.memory.buffer, resultPtr, resultLen);
-      text = new TextDecoder().decode(bytes.slice());
-    } finally {
-      exports.fdtd_solver_free(resultPtr);
-    }
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      throw new FDTDStagedError("solving", "FDTD solver returned a non-JSON result");
-    }
-    if (parsed !== null && typeof parsed === "object" && "error" in parsed) {
-      const message = (parsed as { error: unknown }).error;
+    const result = readSessionResult(exports, handle);
+    if (result.engine !== "fdtd-webgpu") {
       throw new FDTDStagedError(
         "solving",
-        `FDTD solver error: ${typeof message === "string" ? message : JSON.stringify(message)}`,
+        `FDTD solver labelled a WebGPU run as ${JSON.stringify(result.engine)}`,
       );
-    }
-    const result = parsed as FDTDSimulationResult;
-    if (!result || !Array.isArray(result.points)) {
-      throw new FDTDStagedError("solving", "FDTD solver result is missing its points array");
     }
     return result;
   } finally {
     exports.fdtd_session_free(handle);
   }
+}
+
+/**
+ * Resolve the engine choice against WebGPU availability. "webgpu"
+ * without navigator.gpu is a clear solving error; "auto" without it
+ * is the CPU path (labelled fdtd-wasm in the result).
+ */
+export function selectFdtdEngine(
+  choice: FDTDEngineChoice,
+  gpuAvailable: boolean,
+): "webgpu" | "wasm" {
+  if (choice === "wasm") return "wasm";
+  if (gpuAvailable) return "webgpu";
+  if (choice === "webgpu") {
+    throw new FDTDStagedError(
+      "solving",
+      "FDTD engine \"webgpu\" was requested but WebGPU (navigator.gpu) is not available " +
+        "in this browser; choose Auto or CPU WASM, or use a WebGPU-capable browser",
+    );
+  }
+  return "wasm";
+}
+
+/**
+ * Run a request on an already-loaded module with the given GPU
+ * (undefined when navigator.gpu is absent). Exported for tests.
+ */
+export async function solveFDTDWithModule(
+  exports: FDTDExports,
+  request: FDTDSimulationRequest,
+  onProgress: FDTDProgressCallback,
+  gpu: GpuLike | undefined,
+): Promise<FDTDSimulationResult> {
+  const engine = selectFdtdEngine(request.engine ?? "auto", gpu !== undefined);
+  if (engine === "webgpu") {
+    return runFDTDWebGPUSession(exports, request, onProgress, gpu as GpuLike);
+  }
+  return runFDTDSession(exports, request, onProgress);
 }
 
 async function solve(
@@ -321,9 +518,13 @@ async function solve(
       error instanceof Error ? error.message : String(error),
     );
   }
+  // Fail fast on an explicit WebGPU request this browser cannot
+  // serve, before loading the native module.
+  const gpu = (globalThis.navigator as { gpu?: GpuLike } | undefined)?.gpu;
+  selectFdtdEngine(request.engine ?? "auto", gpu !== undefined);
   onProgress(0, request.steps, "loading-native");
   const exports = await getModule();
-  return runFDTDSession(exports, request, onProgress);
+  return solveFDTDWithModule(exports, request, onProgress, gpu);
 }
 
 self.onmessage = async (event: MessageEvent<FDTDWorkerMessage>) => {

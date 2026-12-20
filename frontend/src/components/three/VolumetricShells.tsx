@@ -20,6 +20,7 @@ import {
 } from "three";
 import type { PatternData } from "../../api/nec";
 import { useUIStore } from "../../stores/uiStore";
+import { gainToPatternFraction, patternPeakGainDbi } from "./patternScale";
 
 interface VolumetricShellsProps {
   pattern: PatternData;
@@ -42,7 +43,6 @@ function buildShellGeometry(
   pattern: PatternData,
   thresholdDb: number,
   maxGain: number,
-  minGain: number,
   scale: number
 ): BufferGeometry | null {
   const {
@@ -56,7 +56,6 @@ function buildShellGeometry(
   } = pattern;
 
   const threshold = maxGain - thresholdDb;
-  const gainRange = Math.max(maxGain - minGain, 10);
 
   const positions: number[] = [];
   const indices: number[] = [];
@@ -67,8 +66,8 @@ function buildShellGeometry(
 
       // Clamp to threshold — if gain is below threshold, use threshold surface
       const effectiveGain = Math.max(gainDb, threshold);
-      const normalized =
-        effectiveGain > -999 ? Math.max(0, (effectiveGain - minGain) / gainRange) : 0;
+      // Same fixed 40 dB window below peak as RadiationPattern3D
+      const normalized = gainToPatternFraction(effectiveGain, maxGain);
       const radius = Math.max(0.01, normalized) * scale;
 
       const thetaDeg = theta_start + ti * theta_step;
@@ -123,26 +122,12 @@ export function VolumetricShells({
   const isDark = theme === "dark";
 
   const shells = useMemo(() => {
-    const { gain_dbi, theta_count, phi_count } = pattern;
-
-    // Find gain range
-    let maxGain = -Infinity;
-    let minGain = Infinity;
-    for (let ti = 0; ti < theta_count; ti++) {
-      for (let pi = 0; pi < phi_count; pi++) {
-        const g = gain_dbi[ti]?.[pi] ?? -999;
-        if (g > -999) {
-          maxGain = Math.max(maxGain, g);
-          minGain = Math.min(minGain, g);
-        }
-      }
-    }
-
-    if (maxGain <= -999) return [];
+    const maxGain = patternPeakGainDbi(pattern);
+    if (maxGain === null) return [];
 
     return SHELLS.map((shell) => ({
       ...shell,
-      geometry: buildShellGeometry(pattern, shell.dbBelow, maxGain, minGain, scale),
+      geometry: buildShellGeometry(pattern, shell.dbBelow, maxGain, scale),
     })).filter((s) => s.geometry !== null);
   }, [pattern, scale]);
 

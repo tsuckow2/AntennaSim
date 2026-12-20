@@ -30,7 +30,7 @@ import { PatternFrequencySlider } from "../components/results/PatternFrequencySl
 import { CompareOverlay } from "../components/results/CompareOverlay";
 import { ImportExportPanel } from "../components/editors/ImportExportPanel";
 import { OptimizerPanel } from "../components/editors/OptimizerPanel";
-import { ColorScale } from "../components/ui/ColorScale";
+import { PatternColorScale } from "../components/ui/ColorScale";
 import { SimulationLoadingOverlay } from "../components/ui/SimulationLoadingOverlay";
 import { BandPresets } from "../components/ui/BandPresets";
 import { FrequencySegmentEditor } from "../components/ui/FrequencySegmentEditor";
@@ -485,7 +485,7 @@ export function EditorPage() {
           {/* Color scale */}
           {(viewToggles.pattern || viewToggles.volumetric) && patternData && (
             <div className="absolute bottom-2 right-2 z-10">
-              <ColorScale minLabel="Min" maxLabel="Max" unit="dBi" />
+              <PatternColorScale pattern={patternData} />
             </div>
           )}
 

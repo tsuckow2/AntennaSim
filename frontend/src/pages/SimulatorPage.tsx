@@ -26,7 +26,7 @@ import { BalunEditor } from "../components/editors/BalunEditor";
 import { WireEditorPromo } from "../components/editors/WireEditorPromo";
 import { Button } from "../components/ui/Button";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
-import { ColorScale } from "../components/ui/ColorScale";
+import { PatternColorScale } from "../components/ui/ColorScale";
 import { SimulationLoadingOverlay } from "../components/ui/SimulationLoadingOverlay";
 import { BandPresets } from "../components/ui/BandPresets";
 import { FrequencySegmentEditor } from "../components/ui/FrequencySegmentEditor";
@@ -348,7 +348,7 @@ export function SimulatorPage() {
           {/* Color scale legend (when pattern is visible) */}
           {(viewToggles.pattern || viewToggles.volumetric) && patternData && (
             <div className="absolute bottom-2 right-2 z-10">
-              <ColorScale minLabel="Min" maxLabel="Max" unit="dBi" />
+              <PatternColorScale pattern={patternData} />
             </div>
           )}
 

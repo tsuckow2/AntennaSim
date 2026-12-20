@@ -19,6 +19,7 @@ import type { ModelIR, Material, Vec3 } from "../../dsl/model-ir";
 import { resolveCoaxPort } from "../../dsl/model-ir";
 import type { PatternData } from "../../api/nec";
 import { RadiationPattern3D } from "../three/RadiationPattern3D";
+import { PatternColorScale } from "../ui/ColorScale";
 import { useUIStore } from "../../stores/uiStore";
 
 // ---------------------------------------------------------------------------
@@ -319,6 +320,12 @@ export function ModelIRPreview({ ir, pattern }: ModelIRPreviewProps) {
           />
         )}
       </Canvas>
+
+      {pattern && (
+        <div className="absolute bottom-2 right-2 z-10">
+          <PatternColorScale pattern={pattern} />
+        </div>
+      )}
 
       {!ir && (
         <div className="absolute inset-0 flex items-center justify-center pointer-events-none">

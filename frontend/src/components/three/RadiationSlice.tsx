@@ -17,6 +17,7 @@ import {
   Group,
 } from "three";
 import type { PatternData } from "../../api/nec";
+import { gainToPatternFraction, patternPeakGainDbi } from "./patternScale";
 
 interface RadiationSliceProps {
   pattern: PatternData;
@@ -62,19 +63,8 @@ export function RadiationSlice({
       phi_count,
     } = pattern;
 
-    // Find gain range
-    let maxGain = -Infinity;
-    let minGain = Infinity;
-    for (let ti = 0; ti < theta_count; ti++) {
-      for (let pi = 0; pi < phi_count; pi++) {
-        const g = gain_dbi[ti]?.[pi] ?? -999;
-        if (g > -999) {
-          maxGain = Math.max(maxGain, g);
-          minGain = Math.min(minGain, g);
-        }
-      }
-    }
-    const gainRange = Math.max(maxGain - minGain, 10);
+    // Same fixed 40 dB window below peak as RadiationPattern3D
+    const peakGain = patternPeakGainDbi(pattern) ?? 0;
 
     const positions: number[] = [];
 
@@ -85,7 +75,7 @@ export function RadiationSlice({
 
       for (let ti = 0; ti < theta_count; ti++) {
         const gainDb = gain_dbi[ti]?.[clampedPi] ?? -999;
-        const normalized = gainDb > -999 ? Math.max(0.005, (gainDb - minGain) / gainRange) : 0.005;
+        const normalized = Math.max(0.005, gainToPatternFraction(gainDb, peakGain));
         const radius = normalized * scale;
 
         const thetaDeg = theta_start + ti * theta_step;
@@ -106,7 +96,7 @@ export function RadiationSlice({
 
       for (let pi = 0; pi < phi_count; pi++) {
         const gainDb = gain_dbi[clampedTi]?.[pi] ?? -999;
-        const normalized = gainDb > -999 ? Math.max(0.005, (gainDb - minGain) / gainRange) : 0.005;
+        const normalized = Math.max(0.005, gainToPatternFraction(gainDb, peakGain));
         const radius = normalized * scale;
 
         const thetaDeg = theta_start + clampedTi * theta_step;

@@ -1,9 +1,11 @@
 /**
  * 3D Radiation Pattern surface mesh.
  *
- * Renders the full 3D gain pattern as a spherical mesh where vertex
- * positions are gain_linear * direction_vector. Vertex colors mapped
- * through a perceptual colormap (blue → green → amber → red).
+ * Renders the full 3D gain pattern as a spherical mesh on the fixed
+ * 40 dB window below peak (see patternScale): vertex radius and color
+ * both follow the window fraction, full radius / red at peak gain,
+ * collapsed / dark blue at peak − 40 dB. PatternColorScale labels the
+ * color scale in absolute dBi.
  */
 
 import { useMemo, useRef, useEffect } from "react";
@@ -16,6 +18,12 @@ import {
 import type { Mesh } from "three";
 import type { PatternData } from "../../api/nec";
 import { useUIStore } from "../../stores/uiStore";
+import {
+  PATTERN_COLORMAP_DARK,
+  PATTERN_COLORMAP_LIGHT,
+  gainToPatternFraction,
+  patternPeakGainDbi,
+} from "./patternScale";
 
 interface RadiationPattern3DProps {
   pattern: PatternData;
@@ -32,22 +40,16 @@ interface RadiationPattern3DProps {
 /** Perceptual colormap for gain: blue → cyan → green → yellow → red */
 type ColormapStop = { t: number; color: Color };
 
-const COLORMAP_DARK: ColormapStop[] = [
-  { t: 0.0, color: new Color("#1E3A5F") },
-  { t: 0.25, color: new Color("#2563EB") },
-  { t: 0.5, color: new Color("#10B981") },
-  { t: 0.75, color: new Color("#F59E0B") },
-  { t: 1.0, color: new Color("#EF4444") },
-];
+const COLORMAP_DARK: ColormapStop[] = PATTERN_COLORMAP_DARK.map((s) => ({
+  t: s.t,
+  color: new Color(s.hex),
+}));
 
 /** Light mode: vivid, saturated colors that pop against the light background */
-const COLORMAP_LIGHT: ColormapStop[] = [
-  { t: 0.0, color: new Color("#3B82F6") },
-  { t: 0.25, color: new Color("#6366F1") },
-  { t: 0.5, color: new Color("#10B981") },
-  { t: 0.75, color: new Color("#F59E0B") },
-  { t: 1.0, color: new Color("#EF4444") },
-];
+const COLORMAP_LIGHT: ColormapStop[] = PATTERN_COLORMAP_LIGHT.map((s) => ({
+  t: s.t,
+  color: new Color(s.hex),
+}));
 
 function sampleColormap(t: number, stops: ColormapStop[]): Color {
   const clamped = Math.max(0, Math.min(1, t));
@@ -84,28 +86,10 @@ export function RadiationPattern3D({
       phi_count,
     } = pattern;
 
-    // Find gain range for normalization
-    let maxGain = -Infinity;
-    let minGain = Infinity;
-    for (let ti = 0; ti < theta_count; ti++) {
-      for (let pi = 0; pi < phi_count; pi++) {
-        const g = gain_dbi[ti]?.[pi] ?? -999;
-        if (g > -999) {
-          maxGain = Math.max(maxGain, g);
-          minGain = Math.min(minGain, g);
-        }
-      }
-    }
-
-    if (maxGain <= -999) {
+    const peakGain = patternPeakGainDbi(pattern);
+    if (peakGain === null) {
       return new BufferGeometry();
     }
-
-    // Normalize: convert dBi to linear with max = 1
-    const gainRange = Math.max(maxGain - minGain, 10); // at least 10dB range
-
-    // Threshold: gains below -20dBi from max collapse to center to avoid noise
-    const noiseFloor = maxGain - 30;
 
     // Build vertices, colors, and indices for a sphere mesh
     const positions: number[] = [];
@@ -114,17 +98,12 @@ export function RadiationPattern3D({
 
     for (let ti = 0; ti < theta_count; ti++) {
       for (let pi = 0; pi < phi_count; pi++) {
-        let gainDb = gain_dbi[ti]?.[pi] ?? -999;
+        const gainDb = gain_dbi[ti]?.[pi] ?? -999;
 
-        // Clamp -999.99 and very low gains to zero radius
-        if (gainDb <= -999 || gainDb < noiseFloor) {
-          gainDb = minGain;
-        }
+        // Fixed 40 dB window below peak (0 at/below the floor)
+        const normalized = gainToPatternFraction(gainDb, peakGain);
 
-        // Normalized gain (0-1)
-        const normalized = Math.max(0, (gainDb - minGain) / gainRange);
-
-        // Linear gain for radius — minimum prevents zero-area triangles
+        // Minimum radius prevents zero-area triangles at the floor
         const radius = Math.max(0.005, normalized) * scale;
 
         // NEC2 angles: theta from zenith (0=up, 90=horizon, 180=down)

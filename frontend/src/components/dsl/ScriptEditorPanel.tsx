@@ -9,6 +9,7 @@
 import { useCallback, useState } from "react";
 import { Button } from "../ui/Button";
 import { useDslStore } from "../../stores/dslStore";
+import type { FDTDEngineChoice } from "../../engine/fdtd";
 import type { ScriptDiagnostic } from "../../dsl/executor";
 import type { IRDiagnostic } from "../../dsl/model-ir";
 
@@ -18,6 +19,13 @@ function isScriptDiagnostic(d: ScriptDiagnostic | IRDiagnostic): d is ScriptDiag
 
 export function ScriptEditorPanel() {
   const [femSweep, setFemSweep] = useState({ start: 880, stop: 936, steps: 1, mesh: 0.015, z0: 50, portId: "" });
+  // FDTD shares the FEM sweep's start/stop MHz above (the band belongs
+  // to the model, not the solver); these are the FDTD-specific knobs.
+  // cellMm 0 = auto-derive the fine-cell size in the solver.
+  // 100k steps: a 30k record is far too short for a patch ringdown
+  // (tail ~0.21, S11min badly understated — measured 2026-12-20);
+  // provisional snapshots show progress long before it finishes.
+  const [fdtd, setFdtd] = useState<{ points: number; steps: number; engine: FDTDEngineChoice; cellMm: number; portId: string }>({ points: 61, steps: 100000, engine: "auto", cellMm: 0, portId: "" });
   const script = useDslStore((s) => s.script);
   const setScript = useDslStore((s) => s.setScript);
   const status = useDslStore((s) => s.status);
@@ -28,8 +36,14 @@ export function ScriptEditorPanel() {
   const cancelFEM = useDslStore((s) => s.cancelFEM);
   const femStatus = useDslStore((s) => s.femStatus);
   const femError = useDslStore((s) => s.femError);
+  const runFDTD = useDslStore((s) => s.runFDTD);
+  const cancelFDTD = useDslStore((s) => s.cancelFDTD);
+  const fdtdStatus = useDslStore((s) => s.fdtdStatus);
+  const fdtdError = useDslStore((s) => s.fdtdError);
   const hasModel = Boolean(result?.ir);
   const ports = result?.ir?.ports ?? [];
+  const webgpuAvailable = typeof navigator !== "undefined" && "gpu" in navigator;
+  const fdtdOnCpu = fdtd.engine === "wasm" || (fdtd.engine === "auto" && !webgpuAvailable);
 
   const handleChange = useCallback(
     (e: React.ChangeEvent<HTMLTextAreaElement>) => setScript(e.target.value),
@@ -42,6 +56,7 @@ export function ScriptEditorPanel() {
 
   const isRunning = status === "running";
   const isFemRunning = femStatus === "running";
+  const isFdtdRunning = fdtdStatus === "running";
   const diagnostics = result?.diagnostics ?? [];
 
   return (
@@ -88,8 +103,10 @@ export function ScriptEditorPanel() {
         </div>
       )}
 
-      {/* Footer: status + Run button */}
-      <div className="shrink-0 border-t border-border px-3 py-2 space-y-2">
+      {/* Footer: status + Run button + FEM/FDTD controls. Capped and
+          scrollable so the controls cannot crowd out the textarea on
+          short screens (mobile bottom sheet). */}
+      <div className="shrink-0 max-h-[75%] overflow-y-auto border-t border-border px-3 py-2 space-y-2">
         <div className="grid grid-cols-3 gap-1">
           <label className="text-[10px] text-text-secondary">Start MHz<input aria-label="FEM start frequency" type="number" value={femSweep.start} onChange={(event) => setFemSweep({ ...femSweep, start: Number(event.target.value) })} className="w-full bg-background border border-border rounded px-1 py-1 text-xs" /></label>
           <label className="text-[10px] text-text-secondary">Stop MHz<input aria-label="FEM stop frequency" type="number" value={femSweep.stop} onChange={(event) => setFemSweep({ ...femSweep, stop: Number(event.target.value) })} className="w-full bg-background border border-border rounded px-1 py-1 text-xs" /></label>
@@ -120,6 +137,35 @@ export function ScriptEditorPanel() {
         </div>
         {femStatus === "cancelled" && <p className="text-[11px] text-text-secondary">FEM run cancelled; previous result is stale.</p>}
         {femError && <p className="text-[11px] text-swr-bad">{femError}</p>}
+
+        {/* FDTD controls: band shared with the FEM sweep above. */}
+        <div className="border-t border-border pt-2 space-y-2">
+          <p className="text-[10px] font-semibold text-text-secondary uppercase tracking-wider">FDTD <span className="normal-case font-normal">(shares Start/Stop MHz above)</span></p>
+          <div className="grid grid-cols-3 gap-1">
+            <label className="text-[10px] text-text-secondary">Points<input aria-label="FDTD frequency points" type="number" min={1} max={2001} value={fdtd.points} onChange={(event) => setFdtd({ ...fdtd, points: Number(event.target.value) })} className="w-full bg-background border border-border rounded px-1 py-1 text-xs" /></label>
+            <label className="text-[10px] text-text-secondary">Steps<input aria-label="FDTD time steps" type="number" min={1} step={1000} value={fdtd.steps} onChange={(event) => setFdtd({ ...fdtd, steps: Number(event.target.value) })} className="w-full bg-background border border-border rounded px-1 py-1 text-xs" /></label>
+            <label className="text-[10px] text-text-secondary">Engine<select aria-label="FDTD engine" value={fdtd.engine} onChange={(event) => setFdtd({ ...fdtd, engine: event.target.value as FDTDEngineChoice })} className="w-full bg-background border border-border rounded px-1 py-1 text-xs"><option value="auto">Auto</option><option value="webgpu">WebGPU</option><option value="wasm">CPU WASM</option></select></label>
+            <label className="text-[10px] text-text-secondary">Cell mm (0=auto)<input aria-label="FDTD cell size mm" type="number" min={0} step={0.1} value={fdtd.cellMm} onChange={(event) => setFdtd({ ...fdtd, cellMm: Number(event.target.value) })} className="w-full bg-background border border-border rounded px-1 py-1 text-xs" /></label>
+            <label className="text-[10px] text-text-secondary">Port<select aria-label="FDTD port" value={fdtd.portId || ports[0]?.id || ""} onChange={(event) => setFdtd({ ...fdtd, portId: event.target.value })} className="w-full bg-background border border-border rounded px-1 py-1 text-xs"><option value="" disabled>Select port</option>{ports.map((port) => <option key={port.id} value={port.id}>{port.id}</option>)}</select></label>
+            <div className="flex items-end">
+              {isFdtdRunning ? (
+                <Button size="sm" variant="danger" onClick={cancelFDTD}>Cancel FDTD</Button>
+              ) : (
+                <Button size="sm" variant="secondary" disabled={!hasModel || isRunning || ports.length === 0} onClick={() => void runFDTD({ start_mhz: femSweep.start, stop_mhz: femSweep.stop, points: fdtd.points, steps: fdtd.steps, engine: fdtd.engine, cell_size_m: fdtd.cellMm !== 0 ? fdtd.cellMm / 1000 : undefined, port_id: fdtd.portId || ports[0]?.id })}>Run FDTD</Button>
+              )}
+            </div>
+          </div>
+          {fdtdOnCpu && (
+            <p className="text-[11px] text-swr-warning">
+              CPU stepping runs at roughly 3 steps/s at a Snyder-class mesh, so the
+              default 100,000-step record takes hours — lower the step count for a
+              quick look, and treat short-record results as approximate.
+              {fdtd.engine === "auto" && !webgpuAvailable ? " This browser does not expose WebGPU, so Auto falls back to the CPU path." : ""}
+            </p>
+          )}
+          {fdtdStatus === "cancelled" && <p className="text-[11px] text-text-secondary">FDTD run cancelled; last provisional result is stale.</p>}
+          {fdtdError && fdtdStatus !== "cancelled" && <p className="text-[11px] text-swr-bad">{fdtdError}</p>}
+        </div>
       </div>
     </div>
   );

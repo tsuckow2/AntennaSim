@@ -9,6 +9,9 @@
  * Field names therefore stay snake_case, matching the FEM types.
  */
 
+import type { FrequencyResult } from "../api/nec";
+import type { ModelIR } from "../dsl/model-ir";
+
 /** Probe-fed rectangular patch geometry, all lengths in millimetres. */
 export interface FDTDPatchConfig {
   /** Substrate half-extent in x (substrate spans -sub_hx_mm..+sub_hx_mm). */
@@ -44,10 +47,28 @@ export type FDTDEngineChoice = "auto" | "webgpu" | "wasm";
 export interface FDTDSimulationRequest {
   /** Stepping engine selection; defaults to "auto". */
   engine?: FDTDEngineChoice;
-  /** Named preset understood by the Rust module (e.g. "snyder"). */
+  /**
+   * Named preset understood by the Rust module (e.g. "snyder").
+   * Exactly one of preset / patch / model_ir must be present.
+   */
   preset?: string;
-  /** Explicit patch geometry; overrides/complements the preset. */
+  /** Explicit patch geometry. Exactly one of preset / patch / model_ir. */
   patch?: FDTDPatchConfig;
+  /**
+   * Parametric-builder model to voxelize and solve. Exactly one of
+   * preset / patch / model_ir.
+   */
+  model_ir?: ModelIR;
+  /**
+   * Which model_ir port to drive; omitted selects the model's first
+   * port. Only meaningful with model_ir.
+   */
+  port_id?: string;
+  /**
+   * Target fine-cell size in metres for the model_ir mesh; omitted
+   * lets the module auto-derive it from the geometry and band.
+   */
+  cell_size_m?: number;
   f_start_mhz: number;
   f_stop_mhz: number;
   /** Number of frequency points extracted from the ringdown. */
@@ -81,6 +102,13 @@ export interface FDTDSimulationResult {
   steps: number;
   /** Time step, seconds. */
   dt_s: number;
+  /**
+   * Port reference impedance the S11 values are computed against
+   * (the driven port's impedance for model_ir runs, 50 for
+   * preset/patch). Optional for back-compat with results/fixtures
+   * produced before the field existed; readers default to 50.
+   */
+  reference_impedance_ohms?: number;
 }
 
 /** Error shape the Rust module returns instead of a result. */
@@ -133,6 +161,23 @@ export class FDTDRunAbortedError extends Error {
 /** Validate a request before it reaches the worker/native module. */
 export function validateFDTDRequest(request: FDTDSimulationRequest): void {
   const { engine, f_start_mhz, f_stop_mhz, n_freq, steps, cfl } = request;
+  const sources = [request.preset, request.patch, request.model_ir].filter(
+    (source) => source !== undefined,
+  ).length;
+  if (sources !== 1) {
+    throw new Error(
+      "FDTD request must set exactly one of preset, patch or model_ir",
+    );
+  }
+  if (
+    request.cell_size_m !== undefined &&
+    (!Number.isFinite(request.cell_size_m) || request.cell_size_m <= 0)
+  ) {
+    throw new Error("FDTD cell_size_m must be a positive finite number");
+  }
+  if (request.port_id !== undefined && request.port_id.length === 0) {
+    throw new Error("FDTD port_id must be a non-empty string");
+  }
   if (engine !== undefined && engine !== "auto" && engine !== "webgpu" && engine !== "wasm") {
     throw new Error(
       `FDTD engine must be "auto", "webgpu" or "wasm", got ${JSON.stringify(engine)}`,
@@ -175,4 +220,51 @@ export function validateFDTDRequest(request: FDTDSimulationRequest): void {
       throw new Error("FDTD patch probe position must be finite");
     }
   }
+}
+
+/**
+ * Adapt an FDTD result to the NEC FrequencyResult shape the shared
+ * charts (ImpedanceChart / SWRChart) consume, mirroring
+ * toNECFrequencyResults in engine/fem.ts: gain fields are NaN/null
+ * (FDTD produces no far-field data here). SWR is derived from the
+ * S11 magnitude, g = 10^(s11_db/20), capped below 1 so a 0 dB (or
+ * positive, short-record) point stays finite instead of dividing
+ * by zero. Note swr_50 is SWR against the result's
+ * reference_impedance_ohms (50 unless a model_ir port says
+ * otherwise) — the field name is the NEC shape's, as with FEM.
+ * Points with non-finite values are skipped.
+ */
+export function fdtdResultToFrequencyResults(
+  result: FDTDSimulationResult,
+): FrequencyResult[] {
+  return result.points.flatMap((point) => {
+    if (
+      !Number.isFinite(point.frequency_mhz) ||
+      !Number.isFinite(point.impedance_real_ohms) ||
+      !Number.isFinite(point.impedance_imag_ohms) ||
+      !Number.isFinite(point.s11_db)
+    ) {
+      return [];
+    }
+    const g = Math.min(10 ** (point.s11_db / 20), 0.999);
+    return [
+      {
+        frequency_mhz: point.frequency_mhz,
+        impedance: {
+          real: point.impedance_real_ohms,
+          imag: point.impedance_imag_ohms,
+        },
+        swr_50: (1 + g) / (1 - g),
+        gain_max_dbi: Number.NaN,
+        gain_max_theta: 0,
+        gain_max_phi: 0,
+        front_to_back_db: null,
+        beamwidth_e_deg: null,
+        beamwidth_h_deg: null,
+        efficiency_percent: null,
+        pattern: null,
+        currents: null,
+      },
+    ];
+  });
 }

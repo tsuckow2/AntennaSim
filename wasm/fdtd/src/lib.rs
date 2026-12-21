@@ -24,6 +24,7 @@ pub mod ntff;
 pub mod gpu;
 pub mod grid;
 pub mod material;
+pub mod model_ir;
 pub mod solver;
 pub mod source;
 pub mod thin_wire;

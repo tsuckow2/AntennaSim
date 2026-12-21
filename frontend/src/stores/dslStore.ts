@@ -9,13 +9,26 @@
 import { create } from "zustand";
 import type { ScriptExecution } from "../dsl/executor";
 import { runParametricScript } from "../dsl/run-in-worker";
-import { runBrowserFEM, cancelBrowserFEM } from "../engine/wasm";
+import {
+  runBrowserFEM,
+  cancelBrowserFEM,
+  runBrowserFDTD,
+  cancelBrowserFDTD,
+  type FDTDProgressInfo,
+} from "../engine/wasm";
 import {
   FEMRunAbortedError,
   validateFEMSweep,
   type FEMSimulationRequest,
   type FEMSimulationResult,
 } from "../engine/fem";
+import {
+  FDTDRunAbortedError,
+  validateFDTDRequest,
+  type FDTDEngineChoice,
+  type FDTDSimulationRequest,
+  type FDTDSimulationResult,
+} from "../engine/fdtd";
 import type { ModelIR } from "../dsl/model-ir";
 import PATCH_SRC from "../dsl/examples/patch_908_directional.js?raw";
 
@@ -26,6 +39,27 @@ export type FemRunStatus =
   | "success"
   | "error"
   | "cancelled";
+export type FdtdRunStatus =
+  | "idle"
+  | "running"
+  | "success"
+  | "error"
+  | "cancelled";
+
+/** Options for runFDTD; the model comes from the last script run. */
+export interface FdtdRunOptions {
+  start_mhz: number;
+  stop_mhz: number;
+  /** Frequency points extracted from the ringdown (n_freq). */
+  points: number;
+  /** Total FDTD time steps to run. */
+  steps: number;
+  engine: FDTDEngineChoice;
+  /** Target fine-cell size in metres; omitted = auto-derive. */
+  cell_size_m?: number;
+  /** Port to drive; omitted = the model's first port. */
+  port_id?: string;
+}
 
 interface DslState {
   /** Current script source */
@@ -48,6 +82,17 @@ interface DslState {
     pointsTotal: number;
     stage: string;
   } | null;
+  fdtdStatus: FdtdRunStatus;
+  fdtdResult: FDTDSimulationResult | null;
+  fdtdError: string | null;
+  /** Latest worker progress while an FDTD run is in flight. Kept after
+   * cancel/error so the panel can say how far the record got. */
+  fdtdProgress: FDTDProgressInfo | null;
+  /** Last provisional snapshot from progress updates. Kept visible
+   * (labelled provisional) after cancel/error; cleared by a new run
+   * and superseded by the final result on success. */
+  fdtdProvisional: FDTDSimulationResult | null;
+  fdtdRequestToken: number;
 
   /** Replace the entire script source and reset execution state */
   setScript: (script: string) => void;
@@ -59,6 +104,8 @@ interface DslState {
   runScript: () => Promise<void>;
   runFEM: (options: Omit<FEMSimulationRequest, "model_ir">) => Promise<void>;
   cancelFEM: () => void;
+  runFDTD: (options: FdtdRunOptions) => Promise<void>;
+  cancelFDTD: () => void;
 }
 
 export const useDslStore = create<DslState>((set, get) => ({
@@ -72,8 +119,18 @@ export const useDslStore = create<DslState>((set, get) => ({
   femError: null,
   femRequestToken: 0,
   femProgress: null,
+  fdtdStatus: "idle",
+  fdtdResult: null,
+  fdtdError: null,
+  fdtdProgress: null,
+  fdtdProvisional: null,
+  fdtdRequestToken: 0,
 
-  setScript: (script) =>
+  setScript: (script) => {
+    // A script edit invalidates any FDTD run of the old model. Unlike
+    // FEM (minutes at most), a CPU FDTD record can run for hours, so
+    // actually stop the worker instead of only discarding its result.
+    if (get().fdtdStatus === "running") cancelBrowserFDTD();
     set((state) => ({
       script,
       paramValues: {},
@@ -85,7 +142,15 @@ export const useDslStore = create<DslState>((set, get) => ({
       femError: null,
       femProgress: null,
       femRequestToken: state.femRequestToken + 1,
-    })),
+      fdtdStatus:
+        state.fdtdStatus === "running" || state.fdtdResult || state.fdtdProvisional
+          ? "cancelled"
+          : "idle",
+      fdtdError: null,
+      fdtdProgress: null,
+      fdtdRequestToken: state.fdtdRequestToken + 1,
+    }));
+  },
 
   setParamValue: (key, value) =>
     set((s) => ({ paramValues: { ...s.paramValues, [key]: value } })),
@@ -194,5 +259,89 @@ export const useDslStore = create<DslState>((set, get) => ({
   cancelFEM: () => {
     cancelBrowserFEM();
     set({ femStatus: "cancelled", femError: "FEM run cancelled", femProgress: null });
+  },
+  runFDTD: async (options) => {
+    const state = get();
+    const modelIR = state.result?.ir;
+    if (!modelIR) {
+      set({
+        fdtdStatus: "error",
+        fdtdError: "Run the script successfully before starting FDTD",
+      });
+      return;
+    }
+    const request: FDTDSimulationRequest = {
+      model_ir: modelIR as ModelIR,
+      f_start_mhz: options.start_mhz,
+      f_stop_mhz: options.stop_mhz,
+      n_freq: options.points,
+      steps: options.steps,
+      engine: options.engine,
+      ...(options.cell_size_m !== undefined
+        ? { cell_size_m: options.cell_size_m }
+        : {}),
+      ...(options.port_id ? { port_id: options.port_id } : {}),
+    };
+    try {
+      validateFDTDRequest(request);
+    } catch (error) {
+      set({
+        fdtdStatus: "error",
+        fdtdError: error instanceof Error ? error.message : String(error),
+      });
+      return;
+    }
+    const token = state.fdtdRequestToken + 1;
+    set({
+      fdtdStatus: "running",
+      fdtdError: null,
+      fdtdProgress: null,
+      fdtdProvisional: null,
+      fdtdRequestToken: token,
+    });
+    try {
+      // FDTD always runs in the browser via the FDTD worker (Rust
+      // fdtd_solver.wasm, WebGPU stepping when chosen/available),
+      // independent of the VITE_ENGINE selection, like runFEM.
+      const result = await runBrowserFDTD(request, (progress) => {
+        if (get().fdtdRequestToken !== token) return;
+        set({
+          fdtdProgress: progress,
+          // Snapshots are throttled by the worker; most progress
+          // updates carry none and keep the last provisional visible.
+          ...(progress.provisional
+            ? { fdtdProvisional: progress.provisional }
+            : {}),
+        });
+      });
+      if (get().fdtdRequestToken !== token) return;
+      set({
+        fdtdStatus: "success",
+        fdtdResult: result,
+        fdtdError: null,
+        fdtdProgress: null,
+        fdtdProvisional: null,
+      });
+    } catch (error) {
+      if (get().fdtdRequestToken !== token) return;
+      if (error instanceof FDTDRunAbortedError && error.kind === "cancelled") {
+        // Keep fdtdProvisional/fdtdProgress: the last snapshot stays
+        // visible, labelled cancelled/provisional.
+        set({ fdtdStatus: "cancelled", fdtdError: error.message });
+        return;
+      }
+      set({
+        fdtdStatus: "error",
+        fdtdError: error instanceof Error ? error.message : String(error),
+      });
+    }
+  },
+  cancelFDTD: () => {
+    if (get().fdtdStatus !== "running") return;
+    cancelBrowserFDTD();
+    // The in-flight runFDTD also lands here via FDTDRunAbortedError;
+    // setting state now keeps the UI responsive. Provisional and
+    // progress are kept so the last snapshot stays visible.
+    set({ fdtdStatus: "cancelled", fdtdError: "FDTD run cancelled" });
   },
 }));

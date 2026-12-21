@@ -15,6 +15,7 @@ import { ScriptEditorPanel } from "../components/dsl/ScriptEditorPanel";
 import { ParamSchemaForm } from "../components/dsl/ParamSchemaForm";
 import { ModelIRPreview } from "../components/dsl/ModelIRPreview";
 import { FEMResultsPanel } from "../components/dsl/FEMResultsPanel";
+import { FDTDResultsPanel } from "../components/dsl/FDTDResultsPanel";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import { useDslStore } from "../stores/dslStore";
 import { femGainPatternToNecPattern } from "../engine/fem";
@@ -103,6 +104,7 @@ export function ParametricEditorPage() {
             </ErrorBoundary>
           </div>
           <FEMResultsPanel />
+          <FDTDResultsPanel />
         </main>
 
         {/* === RIGHT PANEL — Param form (desktop only) === */}

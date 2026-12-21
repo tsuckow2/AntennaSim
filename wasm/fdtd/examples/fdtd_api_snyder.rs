@@ -17,6 +17,9 @@ fn main() {
     let req = Request {
         preset: Some("snyder".into()),
         patch: None,
+        model_ir: None,
+        port_id: None,
+        cell_size_m: None,
         f_start_mhz: 1800.0,
         f_stop_mhz: 3000.0,
         n_freq: 121,

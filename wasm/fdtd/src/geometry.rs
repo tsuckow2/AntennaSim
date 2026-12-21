@@ -167,7 +167,7 @@ fn grade_run(dz_start: f32, dz_coarse: f32, target: f32, ratio: f32) -> Vec<f32>
 /// cells of size length/n (within ~d_target/2 of d_target each). Used
 /// for the fine/coarse segments of a graded axis, where the segment
 /// boundaries are required mesh planes.
-fn uniform_run_exact(length: f32, d_target: f32) -> Vec<f32> {
+pub(crate) fn uniform_run_exact(length: f32, d_target: f32) -> Vec<f32> {
     assert!(length > 0.0 && d_target > 0.0);
     let n = (length / d_target).round().max(1.0) as usize;
     vec![length / n as f32; n]
@@ -180,7 +180,7 @@ fn uniform_run_exact(length: f32, d_target: f32) -> Vec<f32> {
 /// the residual evenly, so the total is exactly `length` and no cell
 /// is smaller than ~d_coarse/2 or larger than ~1.5·d_coarse. Returns
 /// sizes in order away from the fine region.
-fn graded_run_exact(d_start: f32, d_coarse: f32, length: f32, ratio: f32) -> Vec<f32> {
+pub(crate) fn graded_run_exact(d_start: f32, d_coarse: f32, length: f32, ratio: f32) -> Vec<f32> {
     assert!(d_start > 0.0 && d_coarse >= d_start && length > 0.0);
     let mut sizes = Vec::new();
     let mut d = d_start;

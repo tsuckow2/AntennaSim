@@ -41,7 +41,7 @@ function fmt(value: number | null, digits: number, unit: string): string {
   return value == null || !Number.isFinite(value) ? "—" : `${value.toFixed(digits)} ${unit}`;
 }
 
-function ResultSummary({
+export function ResultSummary({
   result,
   heading,
   detail,
@@ -100,7 +100,7 @@ function ResultSummary({
   );
 }
 
-function ProvisionalSummary({
+export function ProvisionalSummary({
   result,
   stepsTotal,
   cancelled,

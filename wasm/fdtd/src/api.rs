@@ -9,6 +9,8 @@
 //! request  { preset?: string,
 //!            patch?: { sub_hx_mm, sub_hy_mm, sub_h_mm, eps_r, tand,
 //!                      patch_l_mm, patch_w_mm, probe_x_mm, probe_y_mm },
+//!            model_ir?: ModelIR, port_id?: string,
+//!            cell_size_m?: number,
 //!            f_start_mhz, f_stop_mhz, n_freq, steps, cfl? }
 //! response { engine: "fdtd-wasm" | "fdtd-webgpu",
 //!            points: [{ frequency_mhz, impedance_real_ohms,
@@ -42,6 +44,7 @@ use crate::geometry::{
     DEFAULT_BLEND_MODE, Z_HI, Z_LO,
 };
 use crate::material::Materials;
+use crate::model_ir::{derive, ModelIr};
 use crate::solver::Fdtd;
 use crate::source::{cdiv, DftProbe, GaussianSource, ResistiveSource};
 
@@ -88,14 +91,24 @@ pub struct PatchRequest {
     pub probe_y_mm: f64,
 }
 
-/// One FDTD run request. Exactly one of `preset` / `patch` must be
-/// present.
+/// One FDTD run request. Exactly one of `preset` / `patch` /
+/// `model_ir` must be present.
 #[derive(Clone, Debug, Deserialize)]
 pub struct Request {
     #[serde(default)]
     pub preset: Option<String>,
     #[serde(default)]
     pub patch: Option<PatchRequest>,
+    /// Parametric-builder ModelIR (see [`crate::model_ir`]).
+    #[serde(default)]
+    pub model_ir: Option<ModelIr>,
+    /// Driven port id within `model_ir` (single-port models only).
+    #[serde(default)]
+    pub port_id: Option<String>,
+    /// Target fine cell size for `model_ir` derivation; omitted =
+    /// auto-derive from wavelength/geometry.
+    #[serde(default)]
+    pub cell_size_m: Option<f64>,
     pub f_start_mhz: f64,
     pub f_stop_mhz: f64,
     pub n_freq: usize,
@@ -128,6 +141,9 @@ pub struct Response {
     pub cells: u64,
     pub steps: usize,
     pub dt_s: f64,
+    /// Port/source resistance the S11 values are referenced to
+    /// (50 Ω for preset/patch, the ModelIR port impedance otherwise).
+    pub reference_impedance_ohms: f64,
 }
 
 /// A built FDTD run, stepped in chunks by the host.
@@ -153,50 +169,69 @@ impl Session {
         let cfl = req.cfl.unwrap_or(DEFAULT_CFL);
         let f_centre_mhz = 0.5 * (req.f_start_mhz + req.f_stop_mhz);
 
-        let (spec, grid) = match (&req.preset, &req.patch) {
-            (Some(name), None) => {
-                if !PRESET_NAMES.contains(&name.as_str()) {
-                    return Err(format!(
-                        "unknown preset {name:?} (known: {})",
-                        PRESET_NAMES.join(", ")
-                    ));
+        let n_sources = req.preset.is_some() as usize
+            + req.patch.is_some() as usize
+            + req.model_ir.is_some() as usize;
+        if n_sources != 1 {
+            return Err(
+                "request must give exactly one of preset / patch / model_ir".into(),
+            );
+        }
+        // (grid, materials, feed, port_span, rs, dt)
+        let (grid, mat, feed, port_span, rs, dt) = if let Some(model) = &req.model_ir {
+            let d = derive(
+                model,
+                req.port_id.as_deref(),
+                req.cell_size_m,
+                f_centre_mhz * 1e6,
+                req.f_stop_mhz * 1e6,
+                cfl,
+            )?;
+            (d.grid, d.mat, d.feed, d.port_span, d.rs, d.dt)
+        } else {
+            let (spec, grid) = match (&req.preset, &req.patch) {
+                (Some(name), None) => {
+                    if !PRESET_NAMES.contains(&name.as_str()) {
+                        return Err(format!(
+                            "unknown preset {name:?} (known: {})",
+                            PRESET_NAMES.join(", ")
+                        ));
+                    }
+                    (patch_spec(name), patch_grid_default(name))
                 }
-                (patch_spec(name), patch_grid_default(name))
-            }
-            (None, Some(p)) => {
-                let spec = custom_spec(p, f_centre_mhz)?;
-                // Default mesh ladder: PatchSpec::mesh() falls through
-                // to (24, 0.25 mm, 1.0 mm, 10 mm, 2.0 mm) for the
-                // "custom" name.
-                let (n_sub, d_fine, d_coarse, margin, keepout_half) = spec.mesh();
-                let grid = patch_grid(
-                    &spec,
-                    n_sub,
-                    d_fine,
-                    d_coarse,
-                    margin,
-                    keepout_half,
-                    spec.sub_hx + DOMAIN_MARGIN_M,
-                    spec.sub_hy + DOMAIN_MARGIN_M,
-                    Z_LO,
-                    Z_HI,
-                );
-                (spec, grid)
-            }
-            (Some(_), Some(_)) => {
-                return Err("request must give exactly one of preset / patch, not both".into())
-            }
-            (None, None) => return Err("request must give one of preset / patch".into()),
+                (None, Some(p)) => {
+                    let spec = custom_spec(p, f_centre_mhz)?;
+                    // Default mesh ladder: PatchSpec::mesh() falls
+                    // through to (24, 0.25 mm, 1.0 mm, 10 mm, 2.0 mm)
+                    // for the "custom" name.
+                    let (n_sub, d_fine, d_coarse, margin, keepout_half) = spec.mesh();
+                    let grid = patch_grid(
+                        &spec,
+                        n_sub,
+                        d_fine,
+                        d_coarse,
+                        margin,
+                        keepout_half,
+                        spec.sub_hx + DOMAIN_MARGIN_M,
+                        spec.sub_hy + DOMAIN_MARGIN_M,
+                        Z_LO,
+                        Z_HI,
+                    );
+                    (spec, grid)
+                }
+                _ => unreachable!("exactly one source checked above"),
+            };
+            let dt = grid.courant_dt(cfl as f32);
+            let mut mat = Materials::vacuum(grid.nx, grid.ny, grid.nz, dt);
+            let (feed, _wire) =
+                build_patch_blend_post(&grid, &mut mat, dt, &spec, DEFAULT_BLEND_MODE, 1);
+            (grid, mat, feed, 1, 50.0, dt)
         };
 
         let cells = grid.nx as u64 * grid.ny as u64 * grid.nz as u64;
-        let dt = grid.courant_dt(cfl as f32);
-        let mut mat = Materials::vacuum(grid.nx, grid.ny, grid.nz, dt);
-        let (feed, _wire) =
-            build_patch_blend_post(&grid, &mut mat, dt, &spec, DEFAULT_BLEND_MODE, 1);
         let cpml = Cpml::new(&grid, 12, dt);
         let source = GaussianSource::new((f_centre_mhz * 1e6) as f32, 1.0);
-        let rsource = ResistiveSource { rs: 50.0 };
+        let rsource = ResistiveSource { rs: rs as f32 };
 
         let freqs_mhz: Vec<f64> = (0..req.n_freq)
             .map(|m| {
@@ -207,7 +242,8 @@ impl Session {
         let freqs_hz: Vec<f64> = freqs_mhz.iter().map(|f| f * 1e6).collect();
         let probe = DftProbe::new(freqs_hz, dt);
 
-        let sim = Fdtd::new(grid, mat, cpml, dt, feed, source, rsource, probe, None);
+        let mut sim = Fdtd::new(grid, mat, cpml, dt, feed, source, rsource, probe, None);
+        sim.port_span = port_span;
         Ok(Session {
             sim,
             total_steps: req.steps,
@@ -508,7 +544,8 @@ impl Session {
             } else {
                 (0.0, 0.0)
             };
-            let (sr, si) = cdiv(zr - 50.0, zi, zr + 50.0, zi);
+            let z0 = self.sim.rsource.rs as f64;
+            let (sr, si) = cdiv(zr - z0, zi, zr + z0, zi);
             let mag2 = sr * sr + si * si;
             // Clamp the log: an exact match is −inf dB, a numerical
             // blow-up +inf; both are reported at the clamp bounds.
@@ -540,6 +577,7 @@ impl Session {
             cells: self.cells,
             steps: self.sim.steps_done(),
             dt_s: self.dt_s,
+            reference_impedance_ohms: self.sim.rsource.rs as f64,
         }
     }
 }
@@ -889,6 +927,9 @@ mod tests {
         Request {
             preset: Some("snyder".into()),
             patch: None,
+            model_ir: None,
+            port_id: None,
+            cell_size_m: None,
             f_start_mhz: 1800.0,
             f_stop_mhz: 3000.0,
             n_freq: 13,
@@ -1293,6 +1334,9 @@ mod tests {
                 probe_x_mm: -14.1042 + 7.5658,
                 probe_y_mm: 0.0,
             }),
+            model_ir: None,
+            port_id: None,
+            cell_size_m: None,
             f_start_mhz: 2000.0,
             f_stop_mhz: 2800.0,
             n_freq: 5,

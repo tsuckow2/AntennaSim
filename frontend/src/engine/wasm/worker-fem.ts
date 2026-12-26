@@ -334,7 +334,7 @@ async function solve(
         point_index: pointIndex,
         solver_formulation: "hcurl_nedelec_first_order",
         absorbing_boundary: "silver_muller_first_order",
-        krylov_tolerance: 1e-7,
+        krylov_tolerance: request.krylov_tolerance ?? 1e-7,
         far_field: ffEnabled
           ? {
             theta_step_deg: request.far_field?.theta_step_deg ?? 5,

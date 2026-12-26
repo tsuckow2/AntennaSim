@@ -30,6 +30,8 @@ import {
   type ReferenceAntenna,
   type ReferenceMeshOption,
 } from "../data/referenceAntennas";
+import { detectPhoneLike } from "../utils/mobile";
+import { acquireScreenWakeLock } from "../utils/wakeLock";
 import {
   deriveMeasured,
   evaluateVerdict,
@@ -48,6 +50,10 @@ type CardRun =
       verdict: OverallVerdict | null;
       engine: string;
       elapsedMs: number;
+      /** Mesh preset label that produced this result. */
+      meshLabel: string;
+      /** True for the coarse Phone preset: rough, not literature-grade. */
+      rough: boolean;
     }
   | { status: "error"; message: string };
 
@@ -166,19 +172,33 @@ export function ReferenceAntennasPage() {
     };
   }, [modeled, buildIr]);
 
+  // Phones default to the fast, rough Phone preset; Quick stays the
+  // desktop default (2026-12-26: Quick on a phone outlived the screen
+  // timeout and the browser closed mid-run).
+  const [phoneLike] = useState(detectPhoneLike);
+  const defaultMeshOption = useCallback(
+    (entry: ReferenceAntenna): ReferenceMeshOption | undefined => {
+      const options = entry.meshOptions ?? [];
+      return (
+        (phoneLike ? options.find((o) => o.id === "phone") : undefined) ?? options[0]
+      );
+    },
+    [phoneLike],
+  );
+
   const meshOptionFor = useCallback(
     (entry: ReferenceAntenna): ReferenceMeshOption | undefined => {
       const options = entry.meshOptions ?? [];
-      return options.find((o) => o.id === meshById[entry.id]) ?? options[0];
+      return options.find((o) => o.id === meshById[entry.id]) ?? defaultMeshOption(entry);
     },
-    [meshById],
+    [meshById, defaultMeshOption],
   );
 
   const runCard = useCallback(
     async (entry: ReferenceAntenna): Promise<void> => {
       const ir = latest.current.irById[entry.id];
       const mesh = entry.meshOptions?.find((o) => o.id === latest.current.meshById[entry.id])
-        ?? entry.meshOptions?.[0];
+        ?? defaultMeshOption(entry);
       if (!entry.sweepBand || !mesh) {
         setRunById((prev) => ({
           ...prev,
@@ -231,6 +251,9 @@ export function ReferenceAntennasPage() {
         return;
       }
       setRunById((prev) => ({ ...prev, [entry.id]: { status: "running", progress: null } }));
+      // Keep the screen on while solving (best-effort): a screen-off
+      // browser close killed a phone run mid-sweep on 2026-12-26.
+      const wakeLock = acquireScreenWakeLock();
       try {
         const result = await runBrowserFEM(
           {
@@ -240,6 +263,7 @@ export function ReferenceAntennasPage() {
             steps: mesh.steps,
             mesh_size_m: mesh.meshSizeM,
             mesh_air_grading: mesh.airGrading,
+            krylov_tolerance: mesh.krylovTolerance,
             reference_impedance_ohms: 50,
             far_field: { enabled: false },
           },
@@ -262,6 +286,8 @@ export function ReferenceAntennasPage() {
             verdict,
             engine: result.engine,
             elapsedMs: result.computed_in_ms,
+            meshLabel: mesh.label,
+            rough: mesh.rough ?? false,
           },
         }));
       } catch (error) {
@@ -283,9 +309,11 @@ export function ReferenceAntennasPage() {
             message: error instanceof Error ? error.message : String(error),
           },
         }));
+      } finally {
+        wakeLock.release();
       }
     },
-    [],
+    [defaultMeshOption],
   );
 
   const runAll = useCallback(async () => {
@@ -333,8 +361,11 @@ export function ReferenceAntennasPage() {
               {numbered.length} numbered antennas from the 2.4 GHz literature-validation
               report, plus {additional.length} tracked extras. Each modeled card renders
               the live model — the same DSL geometry the solver meshes — and runs it
-              in your browser. Quick mesh is the default and is sized for the
-              browser; finer meshes are opt-in per card and may exceed the
+              in your browser. Quick mesh is the desktop default and is sized
+              for the browser; on a phone the default is the Phone preset —
+              much coarser with far fewer sweep points, fast at the cost of
+              accuracy, rough rather than literature-grade. Finer meshes are
+              opt-in per card and may exceed the
               browser memory budget (the run then says so instead of failing
               obscurely). Run-all queues the modeled cards sequentially, never
               in parallel.
@@ -552,9 +583,15 @@ export function ReferenceAntennasPage() {
                           </span>
                         )}
                         <span className="text-xs text-text-secondary">
-                          {run.engine} · {(run.elapsedMs / 1000).toFixed(1)} s · quick runs
-                          do not measure far-field
+                          {run.engine} · {run.meshLabel} · {(run.elapsedMs / 1000).toFixed(1)} s
+                          · quick runs do not measure far-field
                         </span>
+                        {run.rough && (
+                          <span className="text-xs font-medium text-warning">
+                            Phone preset: fast and rough — coarse mesh, few points;
+                            not a literature-grade verdict.
+                          </span>
+                        )}
                       </div>
                       <table className="w-full text-sm">
                         <thead>

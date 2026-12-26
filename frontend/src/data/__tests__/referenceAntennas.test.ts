@@ -143,6 +143,52 @@ describe("reference antennas catalog", () => {
     }
   });
 
+  it("gives every modeled card a phone-fast preset (≤100k tets, ≤5 points)", async () => {
+    // 2026-12-26: Quick (192k tets × 13 points) on a phone never
+    // finished before the screen went off and the browser closed.
+    // Phone presets are deliberately coarse + few points, labelled
+    // rough, and auto-selected on phones; Quick stays desktop default.
+    // Measured 2026-12-26: Snyder at ≤50k tets (substrate xy ≥3.5 mm
+    // or air mesh ≥20 mm) collapses Zin to single digits with no dip
+    // in band; 10 mm air / 2.5 mm substrate xy (92,400 tets) is the
+    // coarsest mesh with a recognizable dip, so the bound is 100k.
+    for (const entry of REFERENCE_ANTENNAS.filter((a) => a.status === "modeled")) {
+      const phone = entry.meshOptions!.find((o) => o.id === "phone");
+      expect(phone, `${entry.id} phone preset`).toBeDefined();
+      expect(phone!.rough).toBe(true);
+      expect(phone!.label).toMatch(/Phone \(fast, rough/);
+      expect(phone!.steps).toBeLessThanOrEqual(5);
+      const { ir } = await executeParametricScript(entry.dslSource!, {
+        ...entry.dslParams,
+        ...phone!.dslParams,
+      });
+      expect(ir).toBeDefined();
+      const port = selectFEMPort({
+        model_ir: ir!,
+        start_mhz: entry.sweepBand!.startMhz,
+        stop_mhz: entry.sweepBand!.stopMhz,
+        steps: phone!.steps,
+        mesh_size_m: phone!.meshSizeM,
+        reference_impedance_ohms: 50,
+      });
+      const tets = estimateFEMTetCount(
+        ir!,
+        phone!.meshSizeM,
+        port,
+        phone!.airGrading ? { airGrading: {} } : undefined,
+      );
+      expect(tets, `${entry.id} Phone tet count`).toBeLessThanOrEqual(100_000);
+      const pinned: Record<string, number> = {
+        snyder: 92_400,
+        ansof: 95_040,
+        dipole: 3_888,
+        "dgs-58": 74_880,
+        "patch-908": 23_184,
+      };
+      expect(tets, `${entry.id} Phone tet count (pinned)`).toBe(pinned[entry.id]);
+    }
+  });
+
   it("flags AN-SOF with its standing triple-miss note instead of a chip input", () => {
     const ansof = REFERENCE_ANTENNAS.find((a) => a.id === "ansof");
     expect(ansof?.uncertaintyNote).toMatch(/triple miss/);

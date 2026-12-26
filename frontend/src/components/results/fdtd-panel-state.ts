@@ -15,6 +15,8 @@ export type FdtdPanelRun =
       progress: FDTDProgressInfo | null;
       /** Latest live snapshot, if one has arrived yet. */
       provisional?: FDTDSimulationResult;
+      /** Fallback/budget notice from the worker, once known. */
+      notice?: string;
     }
   | { status: "done"; result: FDTDSimulationResult; elapsedMs: number }
   | {
@@ -22,11 +24,17 @@ export type FdtdPanelRun =
       /** Last provisional snapshot before the cancel, kept visible. */
       provisional?: FDTDSimulationResult;
       progress: FDTDProgressInfo | null;
+      notice?: string;
     }
   | {
       status: "error";
       message: string;
       provisional?: FDTDSimulationResult;
+      /** Stage the run failed at, when the worker reported one. */
+      stage?: string;
+      /** Offer a user-clicked retry on CPU (GPU failure). */
+      retryOnCpu?: boolean;
+      notice?: string;
     };
 
 /**
@@ -43,6 +51,7 @@ export function applyFdtdProgress(
     status: "running",
     progress,
     provisional: progress.provisional ?? run.provisional,
+    notice: progress.notice ?? run.notice,
   };
 }
 
@@ -53,15 +62,23 @@ export function cancelFdtdRun(run: FdtdPanelRun): FdtdPanelRun {
     status: "cancelled",
     provisional: run.provisional,
     progress: run.progress,
+    notice: run.notice,
   };
 }
 
 /** An error keeps the last provisional snapshot visible too. */
-export function failFdtdRun(run: FdtdPanelRun, message: string): FdtdPanelRun {
+export function failFdtdRun(
+  run: FdtdPanelRun,
+  message: string,
+  options: { stage?: string; retryOnCpu?: boolean } = {},
+): FdtdPanelRun {
   return {
     status: "error",
     message,
     provisional: run.status === "running" ? run.provisional : undefined,
+    notice: run.status === "running" ? run.notice : undefined,
+    ...(options.stage ? { stage: options.stage } : {}),
+    ...(options.retryOnCpu ? { retryOnCpu: true } : {}),
   };
 }
 

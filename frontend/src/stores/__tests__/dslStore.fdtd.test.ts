@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ModelIR } from "../../dsl/model-ir";
 import {
   FDTDRunAbortedError,
+  FDTDRunError,
   type FDTDSimulationRequest,
   type FDTDSimulationResult,
 } from "../../engine/fdtd";
@@ -88,6 +89,10 @@ beforeEach(() => {
     fdtdProgress: null,
     fdtdProvisional: null,
     fdtdRequestToken: 0,
+    fdtdNotice: null,
+    fdtdErrorStage: null,
+    fdtdRetryOnCpu: false,
+    fdtdLastOptions: null,
   });
 });
 
@@ -233,6 +238,49 @@ describe("dslStore FDTD", () => {
     useDslStore.getState().setScript("// edited");
     expect(useDslStore.getState().fdtdStatus).toBe("cancelled");
     expect(cancelBrowserFDTDMock).not.toHaveBeenCalled();
+  });
+
+  it("records fallback notice, stage, and retry flag; retry re-runs on CPU", async () => {
+    runBrowserFDTDMock.mockImplementationOnce((_request, onProgress) => {
+      onProgress?.({
+        stepsDone: 0,
+        stepsTotal: 5688,
+        stage: "solving",
+        notice: "Auto fell back to CPU WASM.",
+      });
+      return Promise.reject(
+        new FDTDRunError("solving", "device lost", true),
+      );
+    });
+    await useDslStore.getState().runFDTD(options);
+    let state = useDslStore.getState();
+    expect(state.fdtdStatus).toBe("error");
+    expect(state.fdtdNotice).toBe("Auto fell back to CPU WASM.");
+    expect(state.fdtdErrorStage).toBe("solving");
+    expect(state.fdtdRetryOnCpu).toBe(true);
+    expect(state.fdtdLastOptions).toEqual(options);
+
+    const capped = {
+      ...fdtdResult(5688),
+      engine: "fdtd-wasm" as const,
+      requested_steps: 30000,
+      fallback_notice: "capped",
+    };
+    runBrowserFDTDMock.mockResolvedValueOnce(capped);
+    await useDslStore.getState().retryFDTDOnCpu();
+    const retryRequest = runBrowserFDTDMock.mock.calls[1]?.[0] as FDTDSimulationRequest;
+    expect(retryRequest.engine).toBe("wasm");
+    expect(retryRequest.allow_long_cpu_run).toBeUndefined();
+    state = useDslStore.getState();
+    expect(state.fdtdStatus).toBe("success");
+    expect(state.fdtdNotice).toBe("capped");
+    expect(state.fdtdRetryOnCpu).toBe(false);
+
+    runBrowserFDTDMock.mockResolvedValueOnce(fdtdResult(30000));
+    await useDslStore.getState().retryFDTDOnCpu(true);
+    const uncappedRequest = runBrowserFDTDMock.mock.calls[2]?.[0] as FDTDSimulationRequest;
+    expect(uncappedRequest.engine).toBe("wasm");
+    expect(uncappedRequest.allow_long_cpu_run).toBe(true);
   });
 
   it("cancelFDTD is a no-op when nothing is running", () => {

@@ -15,26 +15,37 @@
  * the session on the CPU; "webgpu" requires navigator.gpu and steps
  * on the GPU via fdtd-gpu.ts (Rust describes the buffers, the driver
  * dispatches, Rust extracts the DFT from the returned record);
- * "auto" uses WebGPU when present and the CPU otherwise, labelled by
- * result.engine. A WebGPU run that is attempted and fails is a clear
- * error — never a silent CPU substitution.
+ * "auto" uses WebGPU when present with an available adapter, and
+ * falls back to the CPU otherwise (absent navigator.gpu or a null
+ * adapter), labelled by result.engine + result.fallback_notice.
+ * A WebGPU run that starts and then fails (device lost, validation
+ * error, limit) is a clear staged error flagged retry-on-CPU for
+ * the UI to offer — never a silent CPU substitution.
+ *
+ * CPU runs are budget-capped (slice 4, engine/fdtd-fallback.ts):
+ * the record is shortened to ~30 estimated minutes unless the
+ * request sets allow_long_cpu_run, with the cap labelled on the
+ * result. The grid itself is not coarsened.
  */
 
 import {
   validateFDTDRequest,
   type FDTDEngineChoice,
+  type FDTDRunStage,
   type FDTDSimulationRequest,
   type FDTDSimulationResult,
 } from "../fdtd";
+import { fdtdCappedRecordNote, planFdtdCpuRun } from "../fdtd-fallback";
 import {
   acquireFdtdGpuDevice,
+  FDTDGpuUnavailableError,
   parseFdtdGpuDescriptor,
   runFdtdWebGPU,
   type FDTDGpuDescriptor,
   type GpuLike,
 } from "./fdtd-gpu";
 
-export type FDTDStage = "validating" | "loading-native" | "solving";
+export type FDTDStage = FDTDRunStage;
 
 export interface FDTDWorkerMessage {
   type: "fdtd_simulate";
@@ -56,6 +67,8 @@ export interface FDTDWorkerError {
   generation: number;
   message: string;
   stage: FDTDStage;
+  /** True when offering a user-clicked retry on CPU makes sense. */
+  retry_on_cpu?: boolean;
 }
 
 export interface FDTDWorkerProgress {
@@ -73,6 +86,12 @@ export interface FDTDWorkerProgress {
    * every snapshot.
    */
   snapshot?: FDTDSimulationResult;
+  /**
+   * Fallback/budget explanation (Auto fell back to CPU and/or the
+   * CPU budget capped the record), present from the first solving
+   * update so the panel can label the run while it steps.
+   */
+  notice?: string;
 }
 
 export type FDTDWorkerResponse = FDTDWorkerSuccess | FDTDWorkerError | FDTDWorkerProgress;
@@ -114,11 +133,21 @@ export const FDTD_CHUNK_STEPS = 2000;
 
 class FDTDStagedError extends Error {
   stage: FDTDStage;
+  /** Offer a user-clicked CPU retry (GPU failure after selection). */
+  retryOnCpu: boolean;
+  /** GPU never started (no adapter): "auto" may fall back to CPU. */
+  gpuUnavailable: boolean;
 
-  constructor(stage: FDTDStage, message: string) {
+  constructor(
+    stage: FDTDStage,
+    message: string,
+    options: { retryOnCpu?: boolean; gpuUnavailable?: boolean } = {},
+  ) {
     super(message);
     this.name = "FDTDStagedError";
     this.stage = stage;
+    this.retryOnCpu = options.retryOnCpu ?? false;
+    this.gpuUnavailable = options.gpuUnavailable ?? false;
   }
 }
 
@@ -246,6 +275,7 @@ type FDTDProgressCallback = (
   stepsTotal: number,
   stage: FDTDStage,
   snapshot?: FDTDSimulationResult,
+  notice?: string,
 ) => void;
 
 /**
@@ -274,7 +304,7 @@ export interface FDTDSnapshotOptions {
  * Rust, whose request schema does not know it.
  */
 function createSession(exports: FDTDExports, request: FDTDSimulationRequest): number {
-  const { engine: _engine, ...rustRequest } = request;
+  const { engine: _engine, allow_long_cpu_run: _allowLong, ...rustRequest } = request;
   const requestBytes = new TextEncoder().encode(JSON.stringify(rustRequest));
   const reqPtr = exports.fdtd_solver_alloc(requestBytes.byteLength);
   if (!reqPtr) {
@@ -545,9 +575,16 @@ export async function runFDTDWebGPUSession(
         },
       );
     } catch (error) {
+      // Classify for the caller: no-adapter (GPU never started,
+      // "auto" may fall back) vs everything else (run failed;
+      // offer a user-clicked CPU retry, never auto-substitute).
       throw new FDTDStagedError(
         "solving",
         `FDTD WebGPU run failed: ${error instanceof Error ? error.message : String(error)}`,
+        {
+          gpuUnavailable: error instanceof FDTDGpuUnavailableError,
+          retryOnCpu: true,
+        },
       );
     } finally {
       device?.destroy?.();
@@ -568,9 +605,12 @@ export async function runFDTDWebGPUSession(
 }
 
 /**
- * Resolve the engine choice against WebGPU availability. "webgpu"
- * without navigator.gpu is a clear solving error; "auto" without it
- * is the CPU path (labelled fdtd-wasm in the result).
+ * Resolve the engine choice against WebGPU presence. "webgpu"
+ * without navigator.gpu is a clear solving error (retry-on-CPU
+ * offer attached); "auto" without it is the CPU fallback path.
+ * Adapter availability is only known once the GPU session asks,
+ * so "auto" with navigator.gpu present resolves to "webgpu" here
+ * and falls back in solveFDTDWithModule if no adapter exists.
  */
 export function selectFdtdEngine(
   choice: FDTDEngineChoice,
@@ -583,14 +623,67 @@ export function selectFdtdEngine(
       "solving",
       "FDTD engine \"webgpu\" was requested but WebGPU (navigator.gpu) is not available " +
         "in this browser; choose Auto or CPU WASM, or use a WebGPU-capable browser",
+      { retryOnCpu: true },
     );
   }
   return "wasm";
 }
 
 /**
+ * Run a request on the CPU under the slice-4 budget: probe the
+ * grid size with a throwaway session, shorten the record to the
+ * budget unless the user allowed a long run, and label any
+ * fallback/cap on progress, snapshots, and the final result.
+ * `fallbackReason` explains why Auto landed on CPU, when it did.
+ * Exported for tests.
+ */
+export async function runFDTDCpuBudgeted(
+  exports: FDTDExports,
+  request: FDTDSimulationRequest,
+  onProgress: FDTDProgressCallback,
+  fallbackReason?: string,
+): Promise<FDTDSimulationResult> {
+  const probeHandle = createSession(exports, request);
+  let cells: number;
+  try {
+    cells = readSessionResult(exports, probeHandle).cells;
+  } finally {
+    exports.fdtd_session_free(probeHandle);
+  }
+  const plan = planFdtdCpuRun({
+    cells,
+    requestedSteps: request.steps,
+    allowLongRun: request.allow_long_cpu_run,
+  });
+  const notices = [
+    ...(fallbackReason ? [fallbackReason] : []),
+    ...(plan.capped ? [fdtdCappedRecordNote(plan)] : []),
+  ];
+  const notice = notices.length > 0 ? notices.join(" ") : undefined;
+  const plannedRequest =
+    plan.steps === request.steps ? request : { ...request, steps: plan.steps };
+  const result = await runFDTDSession(
+    exports,
+    plannedRequest,
+    (done, total, stage, snapshot) => {
+      if (snapshot && notice) snapshot.fallback_notice = notice;
+      onProgress(done, total, stage, snapshot, notice);
+    },
+  );
+  if (notice) result.fallback_notice = notice;
+  if (plan.capped) result.requested_steps = plan.requestedSteps;
+  return result;
+}
+
+/**
  * Run a request on an already-loaded module with the given GPU
  * (undefined when navigator.gpu is absent). Exported for tests.
+ *
+ * "auto" falls back to the budgeted CPU path only when WebGPU
+ * never started (absent or no adapter), labelled. Any failure
+ * after GPU selection — device lost included — propagates as a
+ * staged error flagged retry-on-CPU; substitution is the user's
+ * click, never automatic.
  */
 export async function solveFDTDWithModule(
   exports: FDTDExports,
@@ -598,11 +691,35 @@ export async function solveFDTDWithModule(
   onProgress: FDTDProgressCallback,
   gpu: GpuLike | undefined,
 ): Promise<FDTDSimulationResult> {
-  const engine = selectFdtdEngine(request.engine ?? "auto", gpu !== undefined);
-  if (engine === "webgpu") {
-    return runFDTDWebGPUSession(exports, request, onProgress, gpu as GpuLike);
+  const choice = request.engine ?? "auto";
+  const engine = selectFdtdEngine(choice, gpu !== undefined);
+  if (engine === "wasm") {
+    return runFDTDCpuBudgeted(
+      exports,
+      request,
+      onProgress,
+      choice === "auto"
+        ? "WebGPU is not available in this browser, so Auto fell back to CPU WASM."
+        : undefined,
+    );
   }
-  return runFDTDSession(exports, request, onProgress);
+  try {
+    return await runFDTDWebGPUSession(exports, request, onProgress, gpu as GpuLike);
+  } catch (error) {
+    if (
+      choice === "auto" &&
+      error instanceof FDTDStagedError &&
+      error.gpuUnavailable
+    ) {
+      return runFDTDCpuBudgeted(
+        exports,
+        request,
+        onProgress,
+        `Auto fell back to CPU WASM: ${error.message.replace(/^FDTD WebGPU run failed: /, "")}`,
+      );
+    }
+    throw error;
+  }
 }
 
 async function solve(
@@ -641,8 +758,10 @@ export function shouldPostFdtdProgress(args: {
   stepsDone: number;
   stepsTotal: number;
   hasSnapshot: boolean;
+  hasNotice?: boolean;
 }): boolean {
   if (args.hasSnapshot) return true;
+  if (args.hasNotice) return true;
   if (args.stage !== args.lastStage) return true;
   if (args.stepsTotal > 0 && args.stepsDone >= args.stepsTotal) return true;
   return args.now - args.lastPostedAt >= FDTD_SNAPSHOT_INTERVAL_MS;
@@ -653,7 +772,7 @@ self.onmessage = async (event: MessageEvent<FDTDWorkerMessage>) => {
   if (message.type !== "fdtd_simulate") return;
   let lastPostedAt = Number.NEGATIVE_INFINITY;
   let lastStage: FDTDStage | null = null;
-  const postProgress: FDTDProgressCallback = (steps_done, steps_total, stage, snapshot) => {
+  const postProgress: FDTDProgressCallback = (steps_done, steps_total, stage, snapshot, notice) => {
     const now = performance.now();
     if (
       !shouldPostFdtdProgress({
@@ -664,6 +783,7 @@ self.onmessage = async (event: MessageEvent<FDTDWorkerMessage>) => {
         stepsDone: steps_done,
         stepsTotal: steps_total,
         hasSnapshot: snapshot !== undefined,
+        hasNotice: notice !== undefined,
       })
     ) {
       return;
@@ -678,6 +798,7 @@ self.onmessage = async (event: MessageEvent<FDTDWorkerMessage>) => {
       steps_total,
       stage,
       ...(snapshot ? { snapshot } : {}),
+      ...(notice ? { notice } : {}),
     } satisfies FDTDWorkerProgress);
   };
   try {
@@ -695,6 +816,9 @@ self.onmessage = async (event: MessageEvent<FDTDWorkerMessage>) => {
       generation: message.generation,
       message: error instanceof Error ? error.message : String(error),
       stage: error instanceof FDTDStagedError ? error.stage : "solving",
+      ...(error instanceof FDTDStagedError && error.retryOnCpu
+        ? { retry_on_cpu: true }
+        : {}),
     } satisfies FDTDWorkerError);
   }
 };

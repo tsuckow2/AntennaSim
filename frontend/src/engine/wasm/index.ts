@@ -27,7 +27,7 @@ import { exportMaa } from "../parsers/maa-export";
 import { buildCardDeck } from "../parsers/nec-input";
 import { FEMRunAbortedError, createStatusOnlyFEMResult, type FEMSimulationRequest, type FEMSimulationResult } from "../fem";
 import type { FEMWorkerMessage, FEMWorkerResponse } from "./worker-fem";
-import { FDTDRunAbortedError, type FDTDSimulationRequest, type FDTDSimulationResult } from "../fdtd";
+import { FDTDRunAbortedError, FDTDRunError, type FDTDSimulationRequest, type FDTDSimulationResult } from "../fdtd";
 import type { FDTDWorkerMessage, FDTDWorkerResponse } from "./worker-fdtd";
 import type {
   WorkerRequest,
@@ -77,6 +77,13 @@ export interface FDTDProgressInfo {
    * ringdown has decayed. The resolved final result supersedes it.
    */
   provisional?: FDTDSimulationResult;
+  /**
+   * Fallback/budget explanation from the worker (Auto fell back
+   * to CPU and/or the CPU budget capped the record). Present from
+   * the first solving update; also on the final result as
+   * `fallback_notice`.
+   */
+  notice?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -255,6 +262,7 @@ function ensureFDTDWorkerListener(): void {
         stepsTotal: data.steps_total,
         stage: data.stage,
         ...(data.snapshot ? { provisional: data.snapshot } : {}),
+        ...(data.notice ? { notice: data.notice } : {}),
       });
       return;
     }
@@ -263,7 +271,11 @@ function ensureFDTDWorkerListener(): void {
     clearTimeout(pending.timeoutId);
     pendingFDTDRequests.delete(data.id);
     if (data.type === "success") pending.resolve(data.result);
-    else pending.reject(new Error(data.message));
+    else {
+      pending.reject(
+        new FDTDRunError(data.stage, data.message, data.retry_on_cpu ?? false),
+      );
+    }
   });
   getFdtdWorker().addEventListener("error", (event) => {
     const error = new Error(`FDTD worker error: ${event.message}`);

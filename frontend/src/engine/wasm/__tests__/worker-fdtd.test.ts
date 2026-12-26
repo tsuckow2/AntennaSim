@@ -28,6 +28,8 @@ function makeFakeExports(options: {
   lastError?: string;
   /** JSON returned by fdtd_session_gpu_describe; absent = describe fails. */
   gpuDescriptorJson?: string;
+  /** Grid size the canned result reports (CPU budget probe). */
+  cells?: number;
 } = {}): {
   exports: FDTDExports;
   seenRequests: FDTDSimulationRequest[];
@@ -103,7 +105,7 @@ function makeFakeExports(options: {
         s11min_db: -30,
         bandwidth_mhz: 54,
         tail_ratio: 1e-6,
-        cells: 1000,
+        cells: options.cells ?? 1000,
         // Like the Rust session: steps actually run / imported so
         // far, so mid-run snapshots report their partial count.
         steps: importedProbe ? importedSteps : done,
@@ -476,20 +478,121 @@ describe("worker-fdtd engine selection (fake module + fake GPU)", () => {
     expect(seenRequests).toEqual([]);
   });
 
-  it("auto with a failing GPU errors instead of substituting the CPU", async () => {
+  it("auto with no adapter falls back to CPU, labelled (slice 4)", async () => {
     const { solveFDTDWithModule } = await import("../worker-fdtd");
     const { exports, calls } = gpuFakeExports();
     const { gpu } = makeFakeGpu({ adapterNull: true });
-    await expect(
-      solveFDTDWithModule(
-        exports,
-        { ...SNYDER_FDTD_PRESET, steps: totalSteps, engine: "auto" },
-        () => undefined,
-        gpu,
-      ),
-    ).rejects.toThrow(/FDTD WebGPU run failed: WebGPU is present but no adapter/);
-    expect(calls.stepCalls).toBe(0);
+    const notices: string[] = [];
+    const result = await solveFDTDWithModule(
+      exports,
+      { ...SNYDER_FDTD_PRESET, steps: totalSteps, engine: "auto" },
+      (_done, _total, _stage, _snapshot, notice) => {
+        if (notice) notices.push(notice);
+      },
+      gpu,
+    );
+    expect(result.engine).toBe("fdtd-wasm");
+    expect(result.fallback_notice).toContain("Auto fell back to CPU WASM");
+    expect(result.fallback_notice).toContain("no adapter is available");
+    expect(notices.length).toBeGreaterThan(0);
+    expect(calls.stepCalls).toBeGreaterThan(0);
     expect(calls.importCalls).toEqual([]);
+  });
+
+  it("auto without WebGPU labels the CPU fallback on the result", async () => {
+    const { solveFDTDWithModule } = await import("../worker-fdtd");
+    const { exports } = gpuFakeExports();
+    const result = await solveFDTDWithModule(
+      exports,
+      { ...SNYDER_FDTD_PRESET, steps: totalSteps, engine: "auto" },
+      () => undefined,
+      undefined,
+    );
+    expect(result.engine).toBe("fdtd-wasm");
+    expect(result.fallback_notice).toContain("WebGPU is not available");
+    expect(result.requested_steps).toBeUndefined();
+  });
+
+  it("explicit wasm carries no fallback notice", async () => {
+    const { solveFDTDWithModule } = await import("../worker-fdtd");
+    const { exports } = gpuFakeExports();
+    const result = await solveFDTDWithModule(
+      exports,
+      { ...SNYDER_FDTD_PRESET, steps: totalSteps, engine: "wasm" },
+      () => undefined,
+      undefined,
+    );
+    expect(result.fallback_notice).toBeUndefined();
+  });
+
+  it("caps a long CPU record to the budget and labels it", async () => {
+    const { solveFDTDWithModule } = await import("../worker-fdtd");
+    // Snyder-sized grid: 30k requested steps caps to 5,688.
+    const { exports, seenRequests } = makeFakeExports({ cells: 6_328_080 });
+    const totals: number[] = [];
+    const result = await solveFDTDWithModule(
+      exports,
+      { ...SNYDER_FDTD_PRESET, engine: "wasm" },
+      (_done, total) => totals.push(total),
+      undefined,
+    );
+    expect(result.steps).toBe(5688);
+    expect(result.requested_steps).toBe(30000);
+    expect(result.fallback_notice).toContain("capped the record at 5,688 of 30,000");
+    expect(totals[totals.length - 1]).toBe(5688);
+    // Probe session (requested steps) then the capped session;
+    // worker-level fields never reach Rust.
+    expect(seenRequests.map((r) => r.steps)).toEqual([30000, 5688]);
+    expect(seenRequests[1]).not.toHaveProperty("engine");
+    expect(seenRequests[1]).not.toHaveProperty("allow_long_cpu_run");
+  });
+
+  it("allow_long_cpu_run overrides the CPU cap", async () => {
+    const { solveFDTDWithModule } = await import("../worker-fdtd");
+    const { exports } = makeFakeExports({ cells: 6_328_080 });
+    const result = await solveFDTDWithModule(
+      exports,
+      { ...SNYDER_FDTD_PRESET, steps: 6000, engine: "wasm", allow_long_cpu_run: true },
+      () => undefined,
+      undefined,
+    );
+    expect(result.steps).toBe(6000);
+    expect(result.requested_steps).toBeUndefined();
+    expect(result.fallback_notice).toBeUndefined();
+  });
+
+  it("webgpu with no adapter errors with a retry-on-CPU flag, no CPU substitution", async () => {
+    const { solveFDTDWithModule } = await import("../worker-fdtd");
+    const { exports, calls } = gpuFakeExports();
+    const { gpu } = makeFakeGpu({ adapterNull: true });
+    const error = await solveFDTDWithModule(
+      exports,
+      { ...SNYDER_FDTD_PRESET, steps: totalSteps, engine: "webgpu" },
+      () => undefined,
+      gpu,
+    ).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(/no adapter is available/);
+    expect((error as { retryOnCpu?: boolean }).retryOnCpu).toBe(true);
+    expect(calls.stepCalls).toBe(0);
+  });
+
+  it("device lost mid-run fails with retry-on-CPU, even under auto", async () => {
+    const { solveFDTDWithModule } = await import("../worker-fdtd");
+    const { exports, calls } = gpuFakeExports();
+    const { gpu } = makeFakeGpu({ recordData, deviceLost: true });
+    const error = await solveFDTDWithModule(
+      exports,
+      { ...SNYDER_FDTD_PRESET, steps: totalSteps, engine: "auto" },
+      () => undefined,
+      gpu,
+    ).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(/device lost/);
+    expect((error as { retryOnCpu?: boolean }).retryOnCpu).toBe(true);
+    expect((error as { gpuUnavailable?: boolean }).gpuUnavailable).toBe(false);
+    // No silent CPU substitution after the GPU started.
+    expect(calls.stepCalls).toBe(0);
   });
 
   it("validateFDTDRequest rejects an unknown engine", () => {

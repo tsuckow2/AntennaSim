@@ -240,4 +240,45 @@ describe("WasmEngine FDTD cancellation/timeout coordinator", () => {
     await expect(second).rejects.toThrow(/FDTD worker error: boom/);
     expect(MockWorker.instances[0]!.terminated).toBe(true);
   });
+
+  it("preserves stage and retry-on-CPU on worker errors, notice on progress", async () => {
+    const { runBrowserFDTD } = await import("../index");
+    const { FDTDRunError } = await import("../../fdtd");
+    const seen: unknown[] = [];
+    const promise = runBrowserFDTD(SNYDER_FDTD_PRESET, (progress) => {
+      seen.push(progress);
+    });
+    void promise.catch(() => undefined);
+    const worker = MockWorker.instances[0]!;
+    const msg = worker.lastPosted as FDTDWorkerMessage;
+    worker.emitMessage({
+      type: "progress",
+      id: msg.id,
+      generation: msg.generation,
+      steps_done: 0,
+      steps_total: 5688,
+      stage: "solving",
+      notice: "Auto fell back to CPU WASM.",
+    });
+    worker.emitMessage({
+      type: "error",
+      id: msg.id,
+      generation: msg.generation,
+      message: "FDTD WebGPU run failed: device lost",
+      stage: "solving",
+      retry_on_cpu: true,
+    });
+    const error = await promise.catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(FDTDRunError);
+    expect((error as InstanceType<typeof FDTDRunError>).stage).toBe("solving");
+    expect((error as InstanceType<typeof FDTDRunError>).retryOnCpu).toBe(true);
+    expect(seen).toEqual([
+      {
+        stepsDone: 0,
+        stepsTotal: 5688,
+        stage: "solving",
+        notice: "Auto fell back to CPU WASM.",
+      },
+    ]);
+  });
 });

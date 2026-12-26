@@ -70,7 +70,12 @@ describe("fdtd panel state (live provisional snapshots)", () => {
 
   it("cancel before any snapshot has no provisional to show", () => {
     const cancelled = cancelFdtdRun({ status: "running", progress: null });
-    expect(cancelled).toEqual({ status: "cancelled", provisional: undefined, progress: null });
+    expect(cancelled).toEqual({
+      status: "cancelled",
+      provisional: undefined,
+      progress: null,
+      notice: undefined,
+    });
   });
 
   it("running → error keeps the last provisional", () => {
@@ -84,6 +89,28 @@ describe("fdtd panel state (live provisional snapshots)", () => {
       status: "error",
       message: "device lost",
       provisional: snap,
+      notice: undefined,
+    });
+  });
+
+  it("notice sticks through progress/cancel; error carries stage + retry flag", () => {
+    let run: FdtdPanelRun = { status: "running", progress: null };
+    run = applyFdtdProgress(run, {
+      stepsDone: 0,
+      stepsTotal: 5688,
+      stage: "solving",
+      notice: "Auto fell back to CPU WASM.",
+    });
+    run = applyFdtdProgress(run, { stepsDone: 100, stepsTotal: 5688, stage: "solving" });
+    expect(run).toMatchObject({ notice: "Auto fell back to CPU WASM." });
+    expect(cancelFdtdRun(run)).toMatchObject({ notice: "Auto fell back to CPU WASM." });
+    expect(
+      failFdtdRun(run, "device lost", { stage: "solving", retryOnCpu: true }),
+    ).toMatchObject({
+      status: "error",
+      stage: "solving",
+      retryOnCpu: true,
+      notice: "Auto fell back to CPU WASM.",
     });
   });
 

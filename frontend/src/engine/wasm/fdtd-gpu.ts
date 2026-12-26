@@ -302,6 +302,30 @@ export class FDTDGpuCancelledError extends Error {
   }
 }
 
+/**
+ * WebGPU is present but no usable adapter exists (requestAdapter
+ * returned null or threw). Distinct from limit/device failures:
+ * this is the one GPU failure the worker's "auto" engine may fall
+ * back to CPU for, labelled — the GPU never started.
+ */
+export class FDTDGpuUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "FDTDGpuUnavailableError";
+  }
+}
+
+/**
+ * The GPU device was lost mid-run. The run fails; the worker marks
+ * the error retry-on-CPU so the UI can offer it. Never auto-retried.
+ */
+export class FDTDGpuDeviceLostError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "FDTDGpuDeviceLostError";
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Buffer planning
 // ---------------------------------------------------------------------------
@@ -603,12 +627,12 @@ export async function acquireFdtdGpuDevice(
   try {
     adapter = await gpu.requestAdapter({ powerPreference: "high-performance" });
   } catch (error) {
-    throw new Error(
+    throw new FDTDGpuUnavailableError(
       `WebGPU adapter request failed (${error instanceof Error ? error.message : String(error)})`,
     );
   }
   if (!adapter) {
-    throw new Error(
+    throw new FDTDGpuUnavailableError(
       "WebGPU is present but no adapter is available (requestAdapter returned null); " +
         "the GPU may be blocklisted or disabled in this browser",
     );
@@ -719,7 +743,7 @@ export async function runFdtdWebGPU(
   const dispatchPlan = planFdtdGpuDispatch(descriptor);
 
   const lostError = device.lost.then((info) => {
-    throw new Error(
+    throw new FDTDGpuDeviceLostError(
       `WebGPU device lost during the FDTD run${info.message ? `: ${info.message}` : ""}` +
         `${info.reason ? ` (reason: ${info.reason})` : ""}`,
     );

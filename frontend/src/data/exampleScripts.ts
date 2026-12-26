@@ -1,0 +1,71 @@
+/**
+ * Example parametric scripts for the builder's example selector.
+ *
+ * Every script under `src/dsl/examples/` is listed here with a label
+ * and a suggested sweep band (the band the FEM/FDTD controls switch
+ * to when the example is loaded — the band belongs to the model, and
+ * leaving e.g. the 908 MHz band in place for the Snyder patch would
+ * sweep the wrong decade). Loading an example replaces the editor
+ * source and re-runs it; editing afterwards makes the script
+ * "custom" again (the selector derives that from source equality,
+ * so no separate state can drift).
+ */
+
+import PATCH908_SRC from "../dsl/examples/patch_908_directional.js?raw";
+import PATCH918_SRC from "../dsl/examples/patch_918_petg.js?raw";
+import SNYDER_SRC from "../dsl/examples/snyder_coax.js?raw";
+import ANSOF_SRC from "../dsl/examples/ansof_probe_patch.js?raw";
+import DGS58_SRC from "../dsl/examples/dgs58_patch.js?raw";
+import DIPOLE_SRC from "../dsl/examples/dipole_fat_bar.js?raw";
+
+export interface ExampleScript {
+  id: string;
+  label: string;
+  source: string;
+  /** Suggested sweep band in MHz, applied on load. */
+  bandMhz: { start: number; stop: number };
+}
+
+export const EXAMPLE_SCRIPTS: ExampleScript[] = [
+  {
+    id: "patch_908_directional",
+    label: "908 MHz directional patch",
+    source: PATCH908_SRC,
+    bandMhz: { start: 880, stop: 936 },
+  },
+  {
+    id: "patch_918_petg",
+    label: "918 MHz PETG patch",
+    source: PATCH918_SRC,
+    bandMhz: { start: 880, stop: 960 },
+  },
+  {
+    id: "snyder_coax",
+    label: "Snyder patch — coax wave-port feed",
+    source: SNYDER_SRC,
+    bandMhz: { start: 1800, stop: 3000 },
+  },
+  {
+    id: "ansof_probe_patch",
+    label: "AN-SOF probe-fed patch — coax wave-port feed",
+    source: ANSOF_SRC,
+    bandMhz: { start: 2200, stop: 2600 },
+  },
+  {
+    id: "dgs58_patch",
+    label: "5.8 GHz DGS patch baseline — coax wave-port feed",
+    source: DGS58_SRC,
+    bandMhz: { start: 5400, stop: 6200 },
+  },
+  {
+    id: "dipole_fat_bar",
+    label: "Half-wave dipole — fat square-bar fixture",
+    source: DIPOLE_SRC,
+    bandMhz: { start: 2000, stop: 2800 },
+  },
+];
+
+/** The example whose source matches exactly, or null for a custom script. */
+export function exampleForSource(source: string): ExampleScript | null {
+  return EXAMPLE_SCRIPTS.find((e) => e.source === source) ?? null;
+}

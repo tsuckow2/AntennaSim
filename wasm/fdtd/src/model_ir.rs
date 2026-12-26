@@ -541,8 +541,15 @@ pub fn derive(
         }
         None => {
             let mut d_xy = lambda_stop / (25.0 * eps_max.sqrt());
-            // Smallest conductor sheet dimension / 50 (patch edge
-            // resolution), thinnest dielectric layer / 4.
+            // Smallest conductor sheet dimension / 60 (patch edge
+            // resolution), thinnest dielectric layer / 6. The
+            // dielectric rule binds for patch-class models: at /4 the
+            // Snyder patch derived 0.394 mm xy cells and resonated
+            // 2295 MHz in the browser (-4.4% vs the preset's
+            // 2400.1 MHz, measured 2026-12-20); /6 derives
+            // 0.263 mm. Sheet /60 (was /50) keeps thick-substrate
+            // patches (908 MHz: 88 mm sheet) from refining past the
+            // cell cap while still tightening edge resolution.
             for shape in &shapes {
                 let (lo, hi) = shape.bounds();
                 let dims = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
@@ -557,10 +564,10 @@ pub fn derive(
                 if mats[shape.mat()].conductor {
                     let sheet_dim = dims[0].min(dims[1]);
                     if sheet_dim > 0.0 {
-                        d_xy = d_xy.min(sheet_dim / 50.0);
+                        d_xy = d_xy.min(sheet_dim / 60.0);
                     }
                 } else if dims[2] > 0.0 {
-                    d_xy = d_xy.min(dims[2] / 4.0);
+                    d_xy = d_xy.min(dims[2] / 6.0);
                 }
             }
             let mut d_z = d_xy;
@@ -1110,6 +1117,23 @@ mod tests {
             .contains("axis-aligned"));
         // port_id mismatch
         assert!(derive(&snyder_model(), Some("other"), None, 2.4e9, 2.55e9, 0.2).is_err());
+    }
+
+    #[test]
+    fn derive_snyder_auto_is_finer_than_the_2295mhz_mesh() {
+        // Auto derivation at the builder's Snyder band (1800-3000 MHz).
+        // The pre-2026-12-26 rules (dielectric thick/4) derived
+        // 4,328,064 cells at 0.394 mm xy and resonated 2295 MHz in
+        // the browser; thick/6 + sheet/60 must derive materially
+        // finer while staying well under the 16M-cell cap.
+        let d = derive(&snyder_model(), None, None, 1.8e9, 3.0e9, 0.2).expect("derive");
+        let cells = d.grid.nx as u64 * d.grid.ny as u64 * d.grid.nz as u64;
+        println!(
+            "snyder auto grid {}x{}x{} = {cells} cells dt {:.4e}",
+            d.grid.nx, d.grid.ny, d.grid.nz, d.dt
+        );
+        assert!(cells > 6_000_000, "cells {cells} not finer than the old mesh");
+        assert!(cells < MAX_CELLS, "cells {cells} over cap");
     }
 
     fn lumped_model(pos: [f64; 3], neg: [f64; 3]) -> ModelIr {

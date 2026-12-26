@@ -1,0 +1,36 @@
+import { describe, expect, it } from "vitest";
+import { EXAMPLE_SCRIPTS, exampleForSource } from "../exampleScripts";
+import { executeParametricScript } from "../../dsl/executor";
+
+describe("EXAMPLE_SCRIPTS", () => {
+  it("lists every example with a unique id, label, source, and sane band", () => {
+    expect(EXAMPLE_SCRIPTS.length).toBeGreaterThanOrEqual(6);
+    const ids = EXAMPLE_SCRIPTS.map((e) => e.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    for (const example of EXAMPLE_SCRIPTS) {
+      expect(example.label.length).toBeGreaterThan(0);
+      expect(example.source).toContain("function buildModel");
+      expect(example.bandMhz.start).toBeGreaterThan(0);
+      expect(example.bandMhz.stop).toBeGreaterThan(example.bandMhz.start);
+    }
+    // The Snyder example must be selectable (it previously had to be
+    // pasted in by hand).
+    expect(ids).toContain("snyder_coax");
+  });
+
+  it("every example executes to a ModelIR with a port", async () => {
+    for (const example of EXAMPLE_SCRIPTS) {
+      const result = await executeParametricScript(example.source);
+      expect(result.ir, example.id).toBeDefined();
+      expect(result.ir!.ports.length, example.id).toBeGreaterThanOrEqual(1);
+    }
+  });
+
+  it("exampleForSource matches exact sources only", () => {
+    for (const example of EXAMPLE_SCRIPTS) {
+      expect(exampleForSource(example.source)?.id).toBe(example.id);
+      expect(exampleForSource(`${example.source}\n// edited`)).toBeNull();
+    }
+    expect(exampleForSource("")).toBeNull();
+  });
+});

@@ -1,5 +1,6 @@
 /**
- * ScriptEditorPanel — script textarea, Run button, and inline diagnostics.
+ * ScriptEditorPanel — example selector, script textarea, Run button,
+ * FEM/FDTD controls, and inline diagnostics.
  *
  * The script source is kept in dslStore.  Running the script executes it in
  * a Web Worker.  Diagnostics from both the schema and model phases are shown
@@ -9,6 +10,7 @@
 import { useCallback, useState } from "react";
 import { Button } from "../ui/Button";
 import { useDslStore } from "../../stores/dslStore";
+import { EXAMPLE_SCRIPTS, exampleForSource } from "../../data/exampleScripts";
 import type { FDTDEngineChoice } from "../../engine/fdtd";
 import type { ScriptDiagnostic } from "../../dsl/executor";
 import type { IRDiagnostic } from "../../dsl/model-ir";
@@ -54,6 +56,27 @@ export function ScriptEditorPanel() {
     void runScript();
   }, [runScript]);
 
+  // Example selector: loading an example replaces the source, applies
+  // its suggested sweep band, and runs it. The select's value is
+  // derived from source equality, so any edit flips it to "Custom".
+  const currentExample = exampleForSource(script);
+  const handleExampleChange = useCallback(
+    (e: React.ChangeEvent<HTMLSelectElement>) => {
+      const example = EXAMPLE_SCRIPTS.find((ex) => ex.id === e.target.value);
+      if (!example) return;
+      setScript(example.source);
+      setFemSweep((prev) => ({
+        ...prev,
+        start: example.bandMhz.start,
+        stop: example.bandMhz.stop,
+        portId: "",
+      }));
+      setFdtd((prev) => ({ ...prev, portId: "" }));
+      void runScript();
+    },
+    [setScript, runScript],
+  );
+
   const isRunning = status === "running";
   const isFemRunning = femStatus === "running";
   const isFdtdRunning = fdtdStatus === "running";
@@ -61,6 +84,27 @@ export function ScriptEditorPanel() {
 
   return (
     <div className="flex flex-col h-full">
+      {/* Example selector */}
+      <div className="shrink-0 px-2 pt-2">
+        <label className="text-[10px] text-text-secondary">
+          Example
+          <select
+            aria-label="Example script"
+            value={currentExample?.id ?? ""}
+            onChange={handleExampleChange}
+            className="w-full bg-background border border-border rounded px-1 py-1 text-xs text-text-primary"
+          >
+            <option value="" disabled>
+              Custom script
+            </option>
+            {EXAMPLE_SCRIPTS.map((example) => (
+              <option key={example.id} value={example.id}>
+                {example.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
       {/* Textarea */}
       <div className="flex-1 min-h-0 p-2">
         <textarea

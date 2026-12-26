@@ -22,6 +22,7 @@ GROUP[28] = 3  # tangential-damping factor buffer (SHADER_DAMP)
 for b in (29, 30, 31): GROUP[b] = 3  # graded z-mesh: dzc/idzc/idzn
 for b in (32, 33, 34, 35, 36, 37): GROUP[b] = 3  # graded x/y-mesh: dxc/idxc/idxn/dyc/idyc/idyn
 GROUP[38] = GROUP[39] = GROUP[40] = GROUP[41] = 3  # port-field probe indices (round 8, misc)
+GROUP[42] = GROUP[43] = GROUP[44] = 3  # NTFF table/accumulator/params (slice 6)
 
 def renumber(wgsl):
     def sub(m):
@@ -59,7 +60,8 @@ def usage(wgsl):
                ('update_hx','update_hy','update_hz','update_ex','update_ey','update_ez',
                 'cpml_e_x','cpml_e_y','cpml_e_z','cpml_h_x','cpml_h_y','cpml_h_z',
                 'damp_ex','damp_ey','damp_ez','damp_hx','damp_hy','damp_hz',
-                'wire_update','wire_deposit','pec_ex','pec_ey','pec_ez','source_step')]
+                'wire_update','wire_deposit','pec_ex','pec_ey','pec_ez','source_step',
+                'ntff_accumulate')]
     result = {}
     for e in entries:
         seen = set()
@@ -78,7 +80,7 @@ def usage(wgsl):
 
 shaders = {}
 usage_all = {}
-for key, const in [('h','SHADER_H'), ('e','SHADER_E'), ('cpml','SHADER_CPML'), ('damp','SHADER_DAMP'), ('misc','SHADER_MISC')]:
+for key, const in [('h','SHADER_H'), ('e','SHADER_E'), ('cpml','SHADER_CPML'), ('damp','SHADER_DAMP'), ('misc','SHADER_MISC'), ('ntff','SHADER_NTFF')]:
     raw = extract(const)
     shaders[key] = renumber(raw)
     usage_all[key] = usage(raw)

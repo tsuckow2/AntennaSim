@@ -81,6 +81,7 @@ fn main() {
         n_freq: 61,
         steps: preset_steps,
         cfl: None,
+        far_field: None,
     };
     // SKIP_PRESET=1: model-IR only, steps taken as model steps
     // directly (CPU stepping is ~5 steps/s at this mesh, so the
@@ -105,6 +106,7 @@ fn main() {
         n_freq: 61,
         steps: 1,
         cfl: None,
+        far_field: None,
     };
     let probe = Session::new(&probe_req).expect("probe session");
     let model_steps = match &preset {

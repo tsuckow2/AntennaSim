@@ -421,6 +421,50 @@ pub extern "C" fn fdtd_session_import_probe(
     }
 }
 
+/// Import WebGPU-accumulated NTFF phasor sums into the session
+/// (see [`Session::import_ntff`]): `len` f32 values at `ptr`
+/// (samples × 4 comps × re/im) accumulated over `n_steps` steps.
+/// Returns 0 on success, -1 on error (message in the last-error
+/// buffer).
+///
+/// # Safety
+/// `handle` must be a live handle from [`fdtd_session_create`];
+/// `ptr` must point to `len` readable f32 values.
+#[no_mangle]
+pub extern "C" fn fdtd_session_import_ntff(
+    handle: *mut c_void,
+    ptr: *const f32,
+    len: u32,
+    n_steps: u32,
+) -> i32 {
+    install_panic_hook();
+    let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let session = match unsafe { session_mut(handle) } {
+            Some(session) => session,
+            None => return Err("null session handle".to_string()),
+        };
+        if ptr.is_null() {
+            return Err("null NTFF accumulator pointer".to_string());
+        }
+        let data = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+        session.import_ntff(data, n_steps as usize)?;
+        Ok(())
+    }));
+    match outcome {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => {
+            set_last_error(&e);
+            -1
+        }
+        Err(_) => {
+            if LAST_ERROR_LEN.load(Ordering::SeqCst) == 0 {
+                set_last_error("solver panicked during NTFF import");
+            }
+            -1
+        }
+    }
+}
+
 fn error_json(message: &str) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({ "error": message }))
         .unwrap_or_else(|_| br#"{"error":"serialization failed"}"#.to_vec())

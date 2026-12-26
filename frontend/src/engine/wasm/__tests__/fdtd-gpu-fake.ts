@@ -49,6 +49,8 @@ export interface FakeLayoutRecord {
 export interface FakeGpuOptions {
   /** Record contents the staging readback returns. */
   recordData?: Float32Array;
+  /** NTFF accumulator contents the ntff staging readback returns. */
+  ntffData?: Float32Array;
   /** Adapter limits overrides (merged over generous defaults). */
   limits?: Record<string, number>;
   adapterNull?: boolean;
@@ -114,7 +116,10 @@ export class FakeGpuDevice implements GpuDeviceLike {
         return Promise.resolve();
       },
       getMappedRange: () => {
-        const data = options.recordData ?? new Float32Array(0);
+        const data =
+          (record.label.includes("ntff")
+            ? options.ntffData
+            : options.recordData) ?? new Float32Array(0);
         return data.buffer.slice(
           data.byteOffset,
           data.byteOffset + data.byteLength,
@@ -297,6 +302,8 @@ export function makeDescriptor(overrides: {
   ny?: number;
   nz?: number;
   totalSteps?: number;
+  /** NTFF sample count; adds ntff_table/ntff_acc buffers + params. */
+  ntffSamples?: number;
 } = {}): FDTDGpuDescriptor {
   const nx = overrides.nx ?? 32;
   const ny = overrides.ny ?? 24;
@@ -320,13 +327,13 @@ export function makeDescriptor(overrides: {
   const push = (
     name: string,
     len: number,
-    elem: "f32" | "u8",
+    elem: "f32" | "u8" | "u32",
     zeroInitial: boolean,
     offsetWords = 0,
   ) => {
     buffers.push({
       name,
-      ptr: zeroInitial ? 0 : allocPtr(len * (elem === "f32" ? 4 : 1)),
+      ptr: zeroInitial ? 0 : allocPtr(len * (elem === "u8" ? 1 : 4)),
       len,
       elem,
       offset_words: offsetWords,
@@ -354,6 +361,10 @@ export function makeDescriptor(overrides: {
   push("idyc", ny, "f32", false);
   push("idyn", ny + 1, "f32", false);
 
+  if (overrides.ntffSamples) {
+    push("ntff_table", overrides.ntffSamples * 14, "u32", false);
+    push("ntff_acc", overrides.ntffSamples * 8, "f32", true);
+  }
   const faceDims: Array<[number, number, number]> = [
     // axis, n1, n2 for xlo, xhi, ylo, yhi, zlo, zhi
     [0, ny, nz], [0, ny, nz],
@@ -379,6 +390,15 @@ export function makeDescriptor(overrides: {
       coeff_base: i * 100,
     })),
     buffers,
+    ...(overrides.ntffSamples
+      ? {
+          ntff: {
+            samples: overrides.ntffSamples,
+            frequency_hz: 2.4e9,
+            omega_dt: 0.015,
+          },
+        }
+      : {}),
   };
 }
 
@@ -388,6 +408,9 @@ export function makeUploadSource(seen?: FDTDGpuDescriptorBuffer[]) {
     seen?.push(entry);
     if (entry.elem === "u8") {
       return Uint8Array.from({ length: entry.len }, (_, i) => i % 3);
+    }
+    if (entry.elem === "u32") {
+      return Uint32Array.from({ length: entry.len }, (_, i) => i);
     }
     return new Float32Array(entry.len).fill(1.5);
   };

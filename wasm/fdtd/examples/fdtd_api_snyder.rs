@@ -6,8 +6,11 @@
 //! The optional step count overrides 170 000 (timing probes); the
 //! summary JSON is printed at the end either way. Progress lines go
 //! to stderr so stdout stays parseable JSON.
+//! Env `FDTD_API_FAR_FIELD=1` requests the NTFF far-field pattern
+//! at band centre (slice 6; widened domain margin, see api.rs);
+//! `FDTD_API_FAR_FIELD_MHZ=<mhz>` picks the frequency instead.
 
-use fdtd::api::{Request, Session};
+use fdtd::api::{FarFieldRequest, Request, Session};
 
 fn main() {
     let steps: usize = std::env::args()
@@ -25,6 +28,15 @@ fn main() {
         n_freq: 121,
         steps,
         cfl: None,
+        far_field: match std::env::var("FDTD_API_FAR_FIELD_MHZ") {
+            Ok(mhz) => Some(FarFieldRequest {
+                frequency_mhz: Some(mhz.parse().expect("FDTD_API_FAR_FIELD_MHZ")),
+            }),
+            Err(_) if std::env::var_os("FDTD_API_FAR_FIELD").is_some() => {
+                Some(FarFieldRequest { frequency_mhz: None })
+            }
+            Err(_) => None,
+        },
     };
 
     let t0 = std::time::Instant::now();

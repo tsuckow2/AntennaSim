@@ -882,6 +882,92 @@ fn source_step(@builtin(global_invocation_id) gid: vec3<u32>) {
 "#;
 
 // ---------------------------------------------------------------------------
+// WGSL: NTFF Huygens-box DFT accumulation (slice 6, transcription of
+// ntff.rs Ntff::accumulate). Dispatched once per step AFTER
+// source_step, so state[0] is the completed step count and the E
+// time level is state[0]*dt; H is phased at t - dt/2, exactly as
+// the CPU accumulator. The gather table (Ntff::gpu_table) packs
+// 14 u32 per sample: [e_a x4, e_b x4, h_a x2, h_b x2, axis_a,
+// axis_b]; E gathers average 4, H gathers average 2. Accumulators
+// are raw DFT sums [E_a, E_b, H_a, H_b] as re/im f32 pairs, the
+// Ntff::export_state layout narrowed to f32. The native wgpu host
+// below does not dispatch this (no NTFF in the native driver yet);
+// the WebGPU UI driver does, via the extracted module. Fields and
+// state are declared read_write (as in every other module) even
+// though the kernel only reads them: bind-group layouts derive
+// from one global declaration table.
+// ---------------------------------------------------------------------------
+
+const SHADER_NTFF: &str = r#"
+struct NtffParams {
+    samples: u32,
+    omega_dt: f32,
+    pad0: u32,
+    pad1: u32,
+};
+@group(0) @binding(44) var<uniform> ntff_p: NtffParams;
+@group(0) @binding(2) var<storage, read_write> ex: array<f32>;
+@group(0) @binding(3) var<storage, read_write> ey: array<f32>;
+@group(0) @binding(4) var<storage, read_write> ez: array<f32>;
+@group(0) @binding(5) var<storage, read_write> hx: array<f32>;
+@group(0) @binding(6) var<storage, read_write> hy: array<f32>;
+@group(0) @binding(7) var<storage, read_write> hz: array<f32>;
+@group(0) @binding(20) var<storage, read_write> state: array<u32>;
+@group(0) @binding(42) var<storage, read> ntff_table: array<u32>;
+@group(0) @binding(43) var<storage, read_write> ntff_acc: array<f32>;
+
+fn ntff_e(axis: u32, idx: u32) -> f32 {
+    if (axis == 0u) { return ex[idx]; }
+    if (axis == 1u) { return ey[idx]; }
+    return ez[idx];
+}
+fn ntff_h(axis: u32, idx: u32) -> f32 {
+    if (axis == 0u) { return hx[idx]; }
+    if (axis == 1u) { return hy[idx]; }
+    return hz[idx];
+}
+
+@compute @workgroup_size(256)
+fn ntff_accumulate(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let si = gid.x;
+    if (si >= ntff_p.samples) { return; }
+    let base = si * 14u;
+    let axis_a = ntff_table[base + 12u];
+    let axis_b = ntff_table[base + 13u];
+    let e_a = 0.25 * (ntff_e(axis_a, ntff_table[base])
+        + ntff_e(axis_a, ntff_table[base + 1u])
+        + ntff_e(axis_a, ntff_table[base + 2u])
+        + ntff_e(axis_a, ntff_table[base + 3u]));
+    let e_b = 0.25 * (ntff_e(axis_b, ntff_table[base + 4u])
+        + ntff_e(axis_b, ntff_table[base + 5u])
+        + ntff_e(axis_b, ntff_table[base + 6u])
+        + ntff_e(axis_b, ntff_table[base + 7u]));
+    let h_a = 0.5 * (ntff_h(axis_a, ntff_table[base + 8u])
+        + ntff_h(axis_a, ntff_table[base + 9u]));
+    let h_b = 0.5 * (ntff_h(axis_b, ntff_table[base + 10u])
+        + ntff_h(axis_b, ntff_table[base + 11u]));
+    // state[0] = completed steps; t_e = state[0]*dt (source_step
+    // already ran), H lags by half a step.
+    let step = f32(state[0]);
+    let ph_e = ntff_p.omega_dt * step;
+    let ph_h = ntff_p.omega_dt * (step - 0.5);
+    let ce = cos(ph_e);
+    let se = -sin(ph_e);
+    let ch = cos(ph_h);
+    let sh = -sin(ph_h);
+    let acc = si * 8u;
+    ntff_acc[acc] += e_a * ce;
+    ntff_acc[acc + 1u] += e_a * se;
+    ntff_acc[acc + 2u] += e_b * ce;
+    ntff_acc[acc + 3u] += e_b * se;
+    ntff_acc[acc + 4u] += h_a * ch;
+    ntff_acc[acc + 5u] += h_a * sh;
+    ntff_acc[acc + 6u] += h_b * ch;
+    ntff_acc[acc + 7u] += h_b * sh;
+}
+"#;
+
+// ---------------------------------------------------------------------------
 // Host implementation
 // ---------------------------------------------------------------------------
 

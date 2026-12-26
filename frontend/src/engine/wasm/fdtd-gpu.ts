@@ -47,9 +47,9 @@ export interface FDTDGpuDescriptorBuffer {
   name: string;
   /** Byte pointer into WASM memory (ignored when zero_initial). */
   ptr: number;
-  /** Element count of this entry (f32 or u8 elements per `elem`). */
+  /** Element count of this entry (f32, u8 or u32 elements per `elem`). */
   len: number;
-  elem: "f32" | "u8";
+  elem: "f32" | "u8" | "u32";
   /** Destination offset within the GPU buffer, in 4-byte words. */
   offset_words: number;
   /** True when the GPU buffer starts zeroed and nothing uploads. */
@@ -75,6 +75,15 @@ export interface FDTDGpuDescriptor {
    * driver synthesizes them zeroed at their known sizes.
    */
   buffers: FDTDGpuDescriptorBuffer[];
+  /** NTFF accumulate parameters (slice 6), when far_field requested. */
+  ntff?: FDTDGpuNtff;
+}
+
+export interface FDTDGpuNtff {
+  samples: number;
+  frequency_hz: number;
+  /** Phase increment per step, ω·dt. */
+  omega_dt: number;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -150,8 +159,8 @@ export function parseFdtdGpuDescriptor(parsed: unknown): FDTDGpuDescriptor {
         `FDTD GPU descriptor buffers[${i}] names unknown buffer ${JSON.stringify(name)}`,
       );
     }
-    if (entry.elem !== "f32" && entry.elem !== "u8") {
-      throw new Error(`FDTD GPU descriptor buffer ${name} elem must be "f32" or "u8"`);
+    if (entry.elem !== "f32" && entry.elem !== "u8" && entry.elem !== "u32") {
+      throw new Error(`FDTD GPU descriptor buffer ${name} elem must be "f32", "u8" or "u32"`);
     }
     if (typeof entry.zero_initial !== "boolean") {
       throw new Error(`FDTD GPU descriptor buffer ${name} zero_initial must be a boolean`);
@@ -165,6 +174,33 @@ export function parseFdtdGpuDescriptor(parsed: unknown): FDTDGpuDescriptor {
       zero_initial: entry.zero_initial,
     };
   });
+  let ntff: FDTDGpuNtff | undefined;
+  if (parsed.ntff !== undefined) {
+    if (!isRecord(parsed.ntff)) {
+      throw new Error("FDTD GPU descriptor ntff must be an object");
+    }
+    const frequencyHz = parsed.ntff.frequency_hz;
+    const omegaDt = parsed.ntff.omega_dt;
+    if (typeof frequencyHz !== "number" || !Number.isFinite(frequencyHz) || frequencyHz <= 0) {
+      throw new Error("FDTD GPU descriptor ntff.frequency_hz must be positive");
+    }
+    if (typeof omegaDt !== "number" || !Number.isFinite(omegaDt) || omegaDt <= 0) {
+      throw new Error("FDTD GPU descriptor ntff.omega_dt must be positive");
+    }
+    ntff = {
+      samples: descriptorInt(parsed.ntff, "samples", 1),
+      frequency_hz: frequencyHz,
+      omega_dt: omegaDt,
+    };
+    const table = buffers.find((b) => b.name === "ntff_table");
+    const acc = buffers.find((b) => b.name === "ntff_acc");
+    if (!table || table.len !== ntff.samples * 14 || table.elem !== "u32") {
+      throw new Error("FDTD GPU descriptor ntff_table must hold samples*14 u32");
+    }
+    if (!acc || acc.len !== ntff.samples * 8 || !acc.zero_initial) {
+      throw new Error("FDTD GPU descriptor ntff_acc must hold samples*8 zero-initial f32");
+    }
+  }
   return {
     version: 1,
     nx,
@@ -176,6 +212,7 @@ export function parseFdtdGpuDescriptor(parsed: unknown): FDTDGpuDescriptor {
     params_words: paramsWords as number[],
     faces,
     buffers,
+    ...(ntff ? { ntff } : {}),
   };
 }
 
@@ -353,6 +390,10 @@ function defaultElementCount(name: string, d: FDTDGpuDescriptor): number | undef
     case "fmap_ez": return 90;
     case "fmap_hy": return 108;
     case "fmap_hx": return 18;
+    // NTFF dummies when far_field is not requested (never dispatched).
+    case "ntff_table": return 14;
+    case "ntff_acc": return 8;
+    case "ntff_p": return 4;
     default: return undefined;
   }
 }
@@ -414,6 +455,9 @@ export const FDTD_GPU_DISPATCHED_ENTRIES = [
   "wire_deposit",
   "pec_ex", "pec_ey", "pec_ez",
   "source_step",
+  // Dispatched only when the descriptor carries NTFF parameters
+  // (far_field requested); planFdtdGpuDispatch appends it then.
+  "ntff_accumulate",
 ] as const;
 
 export interface FDTDGpuEntryGroupPlan {
@@ -508,7 +552,7 @@ function wg3(x: number, y: number, z: number): [number, number, number] {
 
 const AXIS_NAMES = ["x", "y", "z"] as const;
 
-/** The 24 dispatches of one time step, in order. */
+/** The dispatches of one time step, in order (24, +1 NTFF when requested). */
 export function planFdtdGpuDispatch(descriptor: FDTDGpuDescriptor): FDTDGpuDispatch[] {
   const { nx, ny, nz } = descriptor;
   const buffers = planFdtdGpuBuffers(descriptor);
@@ -538,6 +582,14 @@ export function planFdtdGpuDispatch(descriptor: FDTDGpuDescriptor): FDTDGpuDispa
     pecDispatch("pec_ey", "ey"),
     pecDispatch("pec_ez", "ez"),
     { entry: "source_step", workgroups: [1, 1, 1] },
+    // NTFF accumulation runs after source_step so state[0] is the
+    // completed step count the kernel phases from.
+    ...(descriptor.ntff
+      ? [{
+          entry: "ntff_accumulate",
+          workgroups: [Math.ceil(descriptor.ntff.samples / 256), 1, 1] as [number, number, number],
+        }]
+      : []),
   ];
 }
 
@@ -701,6 +753,26 @@ function checkF32Upload(view: ArrayBufferView, name: string, len: number): Float
   return view;
 }
 
+function checkU32Upload(view: ArrayBufferView, name: string, len: number): Uint32Array {
+  if (!(view instanceof Uint32Array) || view.length !== len) {
+    throw new Error(
+      `FDTD GPU upload for ${name} must be a Uint32Array of ${len} elements`,
+    );
+  }
+  return view;
+}
+
+/** Result of a WebGPU run: probe record plus NTFF accumulators. */
+export interface FDTDGpuRunResult {
+  /** Probe record, 4 f32 per step. */
+  record: Float32Array;
+  /**
+   * NTFF raw DFT sums (samples × 4 comps × re/im f32), present
+   * only when the descriptor carried NTFF parameters.
+   */
+  ntffAcc?: Float32Array;
+}
+
 /**
  * Run the whole record on the GPU and return it (4 f32 per step).
  * Buffers are destroyed on every exit path; the device itself is
@@ -711,7 +783,7 @@ export async function runFdtdWebGPU(
   descriptor: FDTDGpuDescriptor,
   uploadSource: FDTDGpuUploadSource,
   options: FDTDGpuRunOptions = {},
-): Promise<Float32Array> {
+): Promise<FDTDGpuRunResult> {
   const chunkSteps = Math.max(1, Math.floor(options.chunkSteps ?? 64));
   const totalSteps = descriptor.total_steps;
   const bufferPlan = planFdtdGpuBuffers(descriptor);
@@ -758,6 +830,17 @@ export async function runFdtdWebGPU(
     // Uniforms.
     const paramsBuffer = buffers.get("p") as GpuBufferLike;
     device.queue.writeBuffer(paramsBuffer, 0, new Uint32Array(descriptor.params_words));
+    if (descriptor.ntff) {
+      const ntffParams = new ArrayBuffer(16);
+      const view = new DataView(ntffParams);
+      view.setUint32(0, descriptor.ntff.samples, true);
+      view.setFloat32(4, descriptor.ntff.omega_dt, true);
+      device.queue.writeBuffer(
+        buffers.get("ntff_p") as GpuBufferLike,
+        0,
+        new Uint8Array(ntffParams),
+      );
+    }
     const faceBuffer = buffers.get("face") as GpuBufferLike;
     descriptor.faces.forEach((face, i) => {
       const words = new Uint32Array([
@@ -777,7 +860,9 @@ export async function runFdtdWebGPU(
       const data =
         entry.elem === "u8"
           ? expandU8ToU32(view, entry.name, entry.len)
-          : checkF32Upload(view, entry.name, entry.len);
+          : entry.elem === "u32"
+            ? checkU32Upload(view, entry.name, entry.len)
+            : checkF32Upload(view, entry.name, entry.len);
       device.queue.writeBuffer(buffer, entry.offset_words * 4, data);
     }
 
@@ -955,7 +1040,38 @@ export async function runFdtdWebGPU(
           `FDTD WebGPU record has ${record.length} f32, expected ${FDTD_GPU_RECORD_STRIDE * totalSteps}`,
         );
       }
-      return record;
+      let ntffAcc: Float32Array | undefined;
+      if (descriptor.ntff) {
+        const accPlan = bufferPlan.get("ntff_acc") as FDTDGpuBufferPlanEntry;
+        const accStaging = device.createBuffer({
+          label: "fdtd-ntff-staging",
+          size: accPlan.byteSize,
+          usage: FDTD_GPU_BUFFER_USAGE.MAP_READ | FDTD_GPU_BUFFER_USAGE.COPY_DST,
+        });
+        created.push(accStaging);
+        const encoder = device.createCommandEncoder();
+        encoder.copyBufferToBuffer(
+          buffers.get("ntff_acc") as GpuBufferLike,
+          0,
+          accStaging,
+          0,
+          accPlan.byteSize,
+        );
+        device.queue.submit([encoder.finish()]);
+        await raceLost(device.queue.onSubmittedWorkDone());
+        await raceLost(accStaging.mapAsync(FDTD_GPU_MAP_MODE_READ));
+        try {
+          ntffAcc = new Float32Array(accStaging.getMappedRange().slice(0));
+        } finally {
+          accStaging.unmap();
+        }
+        if (ntffAcc.length !== descriptor.ntff.samples * 8) {
+          throw new Error(
+            `FDTD WebGPU NTFF accumulators have ${ntffAcc.length} f32, expected ${descriptor.ntff.samples * 8}`,
+          );
+        }
+      }
+      return { record, ...(ntffAcc ? { ntffAcc } : {}) };
     } finally {
       if (staging && stagingMapped) {
         try {

@@ -102,6 +102,16 @@ export interface FDTDExports {
     nSteps: number,
     stride: number,
   ): number;
+  /**
+   * Import GPU-accumulated NTFF sums (len f32 at ptr, accumulated
+   * over nSteps steps); returns 0 on success.
+   */
+  fdtd_session_import_ntff(
+    handle: number,
+    ptr: number,
+    len: number,
+    nSteps: number,
+  ): number;
   /** Writes result ptr/len as u32s at outPtr/outLenPtr. */
   fdtd_session_result(handle: number, outPtr: number, outLenPtr: number): number;
   fdtd_session_free(handle: number): void;
@@ -131,6 +141,7 @@ const REQUIRED_EXPORTS = [
   "fdtd_session_total",
   "fdtd_session_gpu_describe",
   "fdtd_session_import_probe",
+  "fdtd_session_import_ntff",
   "fdtd_session_result",
   "fdtd_session_free",
   "fdtd_solver_last_error_len",
@@ -483,6 +494,36 @@ function importProbeRecord(
   }
 }
 
+/** Copy GPU NTFF accumulators into WASM memory and import them. */
+function importNtffAccumulators(
+  exports: FDTDExports,
+  handle: number,
+  acc: Float32Array,
+  nSteps: number,
+): void {
+  const ptr = exports.fdtd_solver_alloc(acc.byteLength);
+  if (!ptr) {
+    throw new FDTDStagedError(
+      "solving",
+      "FDTD solver failed to allocate the NTFF accumulator buffer",
+    );
+  }
+  let importCode: number;
+  try {
+    new Float32Array(exports.memory.buffer, ptr, acc.length).set(acc);
+    importCode = exports.fdtd_session_import_ntff(handle, ptr, acc.length, nSteps);
+  } finally {
+    exports.fdtd_solver_free(ptr);
+  }
+  if (importCode !== 0) {
+    const detail = lastError(exports);
+    throw new FDTDStagedError(
+      "solving",
+      `FDTD solver rejected the GPU NTFF accumulators (code ${importCode})${detail ? `: ${detail}` : ""}`,
+    );
+  }
+}
+
 export async function runFDTDWebGPUSession(
   exports: FDTDExports,
   request: FDTDSimulationRequest,
@@ -508,10 +549,11 @@ export async function runFDTDWebGPUSession(
     }
 
     let record: Float32Array;
+    let ntffAcc: Float32Array | undefined;
     let device: Awaited<ReturnType<typeof acquireFdtdGpuDevice>> | undefined;
     try {
       device = await acquireFdtdGpuDevice(gpu, descriptor);
-      record = await runFdtdWebGPU(
+      const gpuResult = await runFdtdWebGPU(
         device,
         descriptor,
         // Views are re-derived from memory.buffer at each call: WASM
@@ -520,7 +562,9 @@ export async function runFDTDWebGPUSession(
         (entry) =>
           entry.elem === "f32"
             ? new Float32Array(exports.memory.buffer, entry.ptr, entry.len)
-            : new Uint8Array(exports.memory.buffer, entry.ptr, entry.len),
+            : entry.elem === "u32"
+              ? new Uint32Array(exports.memory.buffer, entry.ptr, entry.len)
+              : new Uint8Array(exports.memory.buffer, entry.ptr, entry.len),
         {
           chunkSteps,
           onProgress: (done, total) => onProgress(done, total, "solving"),
@@ -544,6 +588,8 @@ export async function runFDTDWebGPUSession(
           },
         },
       );
+      record = gpuResult.record;
+      ntffAcc = gpuResult.ntffAcc;
     } catch (error) {
       throw new FDTDStagedError(
         "solving",
@@ -554,6 +600,9 @@ export async function runFDTDWebGPUSession(
     }
 
     importProbeRecord(exports, handle, record, descriptor.total_steps);
+    if (ntffAcc) {
+      importNtffAccumulators(exports, handle, ntffAcc, descriptor.total_steps);
+    }
     const result = readSessionResult(exports, handle);
     if (result.engine !== "fdtd-webgpu") {
       throw new FDTDStagedError(

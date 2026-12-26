@@ -11,12 +11,14 @@
 //!                      patch_l_mm, patch_w_mm, probe_x_mm, probe_y_mm },
 //!            model_ir?: ModelIR, port_id?: string,
 //!            cell_size_m?: number,
+//!            far_field?: { frequency_mhz?: number },
 //!            f_start_mhz, f_stop_mhz, n_freq, steps, cfl? }
 //! response { engine: "fdtd-wasm" | "fdtd-webgpu",
 //!            points: [{ frequency_mhz, impedance_real_ohms,
 //!                       impedance_imag_ohms, s11_db }],
 //!            resonant_frequency_mhz, rin_ohms, s11min_db,
-//!            bandwidth_mhz, tail_ratio, cells, steps, dt_s }
+//!            bandwidth_mhz, tail_ratio, cells, steps, dt_s,
+//!            reference_impedance_ohms, far_field? }
 //!          | { error: string }
 //! ```
 //!
@@ -40,11 +42,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::cpml::Cpml;
 use crate::geometry::{
-    build_patch_blend_post, patch_grid, patch_grid_default, patch_spec, PatchShape, PatchSpec,
+    build_patch_blend_post, patch_grid, patch_spec, PatchShape, PatchSpec,
     DEFAULT_BLEND_MODE, Z_HI, Z_LO,
 };
 use crate::material::Materials;
 use crate::model_ir::{derive, ModelIr};
+use crate::ntff::{Ntff, NtffBox};
 use crate::solver::Fdtd;
 use crate::source::{cdiv, DftProbe, GaussianSource, ResistiveSource};
 
@@ -109,12 +112,26 @@ pub struct Request {
     /// auto-derive from wavelength/geometry.
     #[serde(default)]
     pub cell_size_m: Option<f64>,
+    /// Far-field (NTFF) pattern request; omitted = no pattern.
+    #[serde(default)]
+    pub far_field: Option<FarFieldRequest>,
     pub f_start_mhz: f64,
     pub f_stop_mhz: f64,
     pub n_freq: usize,
     pub steps: usize,
     #[serde(default)]
     pub cfl: Option<f64>,
+}
+
+/// Far-field pattern request (slice 6): Huygens-box NTFF phasors
+/// accumulated during stepping at one frequency (default: band
+/// centre), evaluated on a 5° θ/φ grid in the final response.
+/// Provisional snapshots omit the pattern (evaluation is
+/// O(samples × directions), far too costly at snapshot cadence).
+#[derive(Clone, Debug, Deserialize)]
+pub struct FarFieldRequest {
+    #[serde(default)]
+    pub frequency_mhz: Option<f64>,
 }
 
 /// One sampled frequency point.
@@ -144,6 +161,80 @@ pub struct Response {
     /// Port/source resistance the S11 values are referenced to
     /// (50 Ω for preset/patch, the ModelIR port impedance otherwise).
     pub reference_impedance_ohms: f64,
+    /// Far-field pattern, when requested and the run is complete
+    /// (`steps == total`); `None` on provisional snapshots and when
+    /// not requested. `available: false` carries the reason (box
+    /// would cut material, non-positive accepted/radiated power on
+    /// a short record, …) instead of failing the whole run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub far_field: Option<FarField>,
+}
+
+/// NTFF far-field result at one frequency. Gain is IEEE gain
+/// (4πU/P_acc, P_acc = ½·Re{V·I*} at the port); directivity is
+/// 4πU/P_rad with P_rad the sphere integral. `box_flux_w` is the
+/// independent Huygens-box Poynting flux and `flux_ratio` =
+/// box_flux/P_rad is the NTFF self-check (≈1 when the box and
+/// record are sound; the 2026-10-17 Snyder run read ≈0.86 with a
+/// box that cut through the substrate — this API refuses such
+/// boxes, see `derive_ntff_box`).
+#[derive(Clone, Debug, Serialize)]
+pub struct FarField {
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Set when the pattern is reported but its self-checks say
+    /// not to trust the absolute gain (flux ratio far from 1,
+    /// efficiency above 1 — typically a too-short record).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    pub frequency_mhz: f64,
+    /// Polar angles, degrees, 0..=180 step 5 (37 values).
+    pub theta_deg: Vec<f64>,
+    /// Azimuth angles, degrees, 0..<360 step 5 (72 values).
+    pub phi_deg: Vec<f64>,
+    /// Gain dBi on the [theta][phi] grid (empty when unavailable).
+    pub gain_dbi: Vec<Vec<f64>>,
+    /// Directivity dBi on the [theta][phi] grid.
+    pub directivity_dbi: Vec<Vec<f64>>,
+    pub max_gain_dbi: Option<f64>,
+    pub max_gain_theta_deg: Option<f64>,
+    pub max_gain_phi_deg: Option<f64>,
+    pub max_directivity_dbi: Option<f64>,
+    pub radiated_power_w: Option<f64>,
+    pub accepted_power_w: Option<f64>,
+    /// P_rad / P_acc (can exceed 1 on a short/biased record; the
+    /// flux ratio says how much to trust it).
+    pub radiation_efficiency: Option<f64>,
+    pub box_flux_w: Option<f64>,
+    pub flux_ratio: Option<f64>,
+    /// Huygens-box surface samples accumulated.
+    pub ntff_samples: usize,
+}
+
+impl FarField {
+    fn unavailable(frequency_mhz: f64, message: String, ntff_samples: usize) -> Self {
+        Self {
+            available: false,
+            message: Some(message),
+            warning: None,
+            frequency_mhz,
+            theta_deg: Vec::new(),
+            phi_deg: Vec::new(),
+            gain_dbi: Vec::new(),
+            directivity_dbi: Vec::new(),
+            max_gain_dbi: None,
+            max_gain_theta_deg: None,
+            max_gain_phi_deg: None,
+            max_directivity_dbi: None,
+            radiated_power_w: None,
+            accepted_power_w: None,
+            radiation_efficiency: None,
+            box_flux_w: None,
+            flux_ratio: None,
+            ntff_samples,
+        }
+    }
 }
 
 /// A built FDTD run, stepped in chunks by the host.
@@ -158,6 +249,15 @@ pub struct Session {
     /// probe record has been imported via
     /// [`Session::import_probe`].
     engine: &'static str,
+    /// NTFF accumulator when `far_field` was requested and a sound
+    /// Huygens box exists; `ntff_error` carries the reason when it
+    /// was requested but no sound box exists.
+    ntff: Option<Ntff>,
+    ntff_error: Option<String>,
+    ntff_freq_mhz: Option<f64>,
+    /// Packed GPU gather table (see `Ntff::gpu_table`), built once
+    /// at construction so the descriptor can point into it.
+    ntff_table: Vec<u32>,
 }
 
 impl Session {
@@ -189,6 +289,24 @@ impl Session {
             )?;
             (d.grid, d.mat, d.feed, d.port_span, d.rs, d.dt)
         } else {
+            // Far-field runs widen the xy domain margin: the frozen
+            // 7.2 mm margin puts the substrate/ground edge ~7 cells
+            // from the domain boundary, inside the 12-cell CPML, so
+            // no Huygens box inside the CPML can enclose the
+            // material — a box cutting the substrate is exactly the
+            // ~14% flux shortfall measured 2026-10-17. 20 coarse
+            // cells of margin puts the material edge ~20 cells in,
+            // clear of the box face at 13. Zin on a far-field run
+            // therefore comes from a slightly larger domain than
+            // the frozen preset grid (cells count in the result
+            // says so); without far_field the grid is untouched.
+            let domain_margin = |d_coarse: f32| {
+                if req.far_field.is_some() {
+                    (20.0 * d_coarse).max(DOMAIN_MARGIN_M)
+                } else {
+                    DOMAIN_MARGIN_M
+                }
+            };
             let (spec, grid) = match (&req.preset, &req.patch) {
                 (Some(name), None) => {
                     if !PRESET_NAMES.contains(&name.as_str()) {
@@ -197,14 +315,9 @@ impl Session {
                             PRESET_NAMES.join(", ")
                         ));
                     }
-                    (patch_spec(name), patch_grid_default(name))
-                }
-                (None, Some(p)) => {
-                    let spec = custom_spec(p, f_centre_mhz)?;
-                    // Default mesh ladder: PatchSpec::mesh() falls
-                    // through to (24, 0.25 mm, 1.0 mm, 10 mm, 2.0 mm)
-                    // for the "custom" name.
+                    let spec = patch_spec(name);
                     let (n_sub, d_fine, d_coarse, margin, keepout_half) = spec.mesh();
+                    let m = domain_margin(d_coarse);
                     let grid = patch_grid(
                         &spec,
                         n_sub,
@@ -212,8 +325,29 @@ impl Session {
                         d_coarse,
                         margin,
                         keepout_half,
-                        spec.sub_hx + DOMAIN_MARGIN_M,
-                        spec.sub_hy + DOMAIN_MARGIN_M,
+                        spec.sub_hx + m,
+                        spec.sub_hy + m,
+                        Z_LO,
+                        Z_HI,
+                    );
+                    (spec, grid)
+                }
+                (None, Some(p)) => {
+                    let spec = custom_spec(p, f_centre_mhz)?;
+                    // Default mesh ladder: PatchSpec::mesh() falls
+                    // through to (24, 0.25 mm, 1.0 mm, 10 mm, 2.0 mm)
+                    // for the "custom" name.
+                    let (n_sub, d_fine, d_coarse, margin, keepout_half) = spec.mesh();
+                    let m = domain_margin(d_coarse);
+                    let grid = patch_grid(
+                        &spec,
+                        n_sub,
+                        d_fine,
+                        d_coarse,
+                        margin,
+                        keepout_half,
+                        spec.sub_hx + m,
+                        spec.sub_hy + m,
                         Z_LO,
                         Z_HI,
                     );
@@ -242,6 +376,25 @@ impl Session {
         let freqs_hz: Vec<f64> = freqs_mhz.iter().map(|f| f * 1e6).collect();
         let probe = DftProbe::new(freqs_hz, dt);
 
+        // Far-field NTFF (slice 6): derive the Huygens box from the
+        // material bounding box BEFORE the grid/materials move into
+        // the solver. A box that would cut material is refused
+        // (reported unavailable in the result, run proceeds).
+        let (ntff, ntff_error, ntff_freq_mhz, ntff_table) = match &req.far_field {
+            None => (None, None, None, Vec::new()),
+            Some(ff) => {
+                let f_mhz = ff.frequency_mhz.unwrap_or(f_centre_mhz);
+                match derive_ntff_box(&grid, &mat) {
+                    Ok(bx) => {
+                        let ntff = Ntff::new(&grid, bx, (0.0, 0.0, 0.0), vec![f_mhz * 1e6], dt);
+                        let table = ntff.gpu_table();
+                        (Some(ntff), None, Some(f_mhz), table)
+                    }
+                    Err(e) => (None, Some(e), Some(f_mhz), Vec::new()),
+                }
+            }
+        };
+
         let mut sim = Fdtd::new(grid, mat, cpml, dt, feed, source, rsource, probe, None);
         sim.port_span = port_span;
         Ok(Session {
@@ -251,6 +404,10 @@ impl Session {
             cells,
             dt_s: dt as f64,
             engine: "fdtd-wasm",
+            ntff,
+            ntff_error,
+            ntff_freq_mhz,
+            ntff_table,
         })
     }
 
@@ -259,7 +416,17 @@ impl Session {
     pub fn step_chunk(&mut self, n: usize) -> (usize, usize) {
         let done = self.sim.steps_done();
         let run = n.min(self.total_steps.saturating_sub(done));
-        self.sim.run(run);
+        if let Some(ntff) = &mut self.ntff {
+            // NTFF phasors accumulate every step (E at its time
+            // level, H phased at t − dt/2 inside `accumulate`).
+            let dt = self.dt_s;
+            for s in 0..run {
+                self.sim.step();
+                ntff.accumulate(&self.sim.grid, (done + s + 1) as f64 * dt);
+            }
+        } else {
+            self.sim.run(run);
+        }
         (self.sim.steps_done(), self.total_steps)
     }
 
@@ -309,6 +476,37 @@ impl Session {
         self.sim.restore_clock(n);
         self.engine = "fdtd-webgpu";
         Ok(n)
+    }
+
+    /// Import NTFF accumulator state produced by the WebGPU
+    /// accumulate kernel: `data` is samples×4 complex f32 pairs
+    /// ([E_a, E_b, H_a, H_b] raw DFT sums, re/im interleaved) for
+    /// `n_steps` accumulated steps — the exact layout
+    /// `Ntff::export_state` produces, narrowed to f32 on the GPU.
+    /// Replaces any CPU-accumulated state (the GPU path never steps
+    /// the CPU session). Returns the sample count.
+    pub fn import_ntff(&mut self, data: &[f32], n_steps: usize) -> Result<usize, String> {
+        let ntff = self
+            .ntff
+            .as_mut()
+            .ok_or("import_ntff: session has no NTFF accumulator (far_field not requested or box unavailable)")?;
+        let expect = ntff.n_samples() * 8;
+        if data.len() != expect {
+            return Err(format!(
+                "import_ntff: {} f32 values, expected {expect} ({} samples × 4 comps × re/im)",
+                data.len(),
+                ntff.n_samples()
+            ));
+        }
+        if n_steps > self.total_steps {
+            return Err(format!(
+                "import_ntff: {n_steps} steps exceeds the requested {} steps",
+                self.total_steps
+            ));
+        }
+        let widened: Vec<f64> = data.iter().map(|&x| x as f64).collect();
+        ntff.import_state(n_steps, &widened);
+        Ok(ntff.n_samples())
     }
 
     /// JSON descriptor for the WebGPU driver (slice 3): everything
@@ -487,6 +685,21 @@ impl Session {
         }
         buffers.extend(coeff_buffers);
         buffers.extend(psi_buffers);
+        // NTFF (slice 6): gather table uploaded, accumulator
+        // zero-initial. Both buffers are always declared in the
+        // WGSL; without far_field they are 1-element dummies and
+        // the ntff_accumulate entry is never dispatched.
+        if self.ntff.is_some() {
+            buffers.push(gpu_buffer("ntff_table", &self.ntff_table, "u32", 0, false));
+            buffers.push(GpuBuffer {
+                name: "ntff_acc",
+                ptr: 0,
+                len: self.ntff.as_ref().map_or(1, |n| n.n_samples() * 8),
+                elem: "f32",
+                offset_words: 0,
+                zero_initial: true,
+            });
+        }
         for (name, graded) in [
             ("dzc", &g.dzc),
             ("idzc", &g.idzc),
@@ -501,6 +714,13 @@ impl Session {
             buffers.push(gpu_buffer(name, graded, "f32", 0, false));
         }
 
+        let ntff = self.ntff.as_ref().map(|n| GpuNtff {
+            samples: n.n_samples(),
+            frequency_hz: n.freqs()[0],
+            // Phase increment per step, ω·dt; the kernel rotates by
+            // step count from the on-GPU state counter.
+            omega_dt: 2.0 * std::f64::consts::PI * n.freqs()[0] * self.dt_s,
+        });
         let descriptor = GpuDescriptor {
             version: 1,
             nx,
@@ -512,6 +732,7 @@ impl Session {
             params_words,
             faces,
             buffers,
+            ntff,
         };
         serde_json::to_string(&descriptor)
             .map_err(|e| format!("gpu descriptor serialization failed: {e}"))
@@ -566,6 +787,7 @@ impl Session {
             });
         }
         let summary = summarize(&self.freqs_mhz, &zin, &s11_db);
+        let far_field = self.far_field_result();
         Response {
             engine: self.engine,
             points,
@@ -578,8 +800,238 @@ impl Session {
             steps: self.sim.steps_done(),
             dt_s: self.dt_s,
             reference_impedance_ohms: self.sim.rsource.rs as f64,
+            far_field,
         }
     }
+
+    /// Evaluate the NTFF pattern for a completed run. `None` when
+    /// far_field was not requested or the record is partial
+    /// (provisional snapshot — evaluation is O(samples × 2664
+    /// directions) and snapshots run at ~4/s).
+    fn far_field_result(&self) -> Option<FarField> {
+        let f_mhz = self.ntff_freq_mhz?;
+        if self.sim.steps_done() < self.total_steps {
+            return None;
+        }
+        if let Some(err) = &self.ntff_error {
+            return Some(FarField::unavailable(f_mhz, err.clone(), 0));
+        }
+        let ntff = self.ntff.as_ref()?;
+        let samples = ntff.n_samples();
+        if ntff.steps() == 0 {
+            return Some(FarField::unavailable(
+                f_mhz,
+                "NTFF accumulator has no steps (GPU accumulators not imported?)".into(),
+                samples,
+            ));
+        }
+        // Accepted power at the NTFF frequency from the port
+        // record: raw DFT sums scaled by (2/N)², P = ½·Re{V·I*}.
+        let (v, i) = self.sim.probe.series();
+        let n = v.len();
+        if n == 0 {
+            return Some(FarField::unavailable(
+                f_mhz,
+                "no port record to normalize gain against".into(),
+                samples,
+            ));
+        }
+        let omega_dt = 2.0 * std::f64::consts::PI * f_mhz * 1e6 * self.dt_s;
+        let (mut vr, mut vi, mut ir, mut ii) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for m in 0..n {
+            // Same phase convention as DftProbe::dft: sample m
+            // carries e^(−iω·m·dt) (its recurrence starts at 1).
+            // P_acc = ½·Re{V·I*} is phase-convention invariant, and
+            // matching DftProbe keeps this identical to computing
+            // it from probe.dft() at a sweep point.
+            let ph = omega_dt * m as f64;
+            let (c, s) = (ph.cos(), -ph.sin());
+            vr += v[m] as f64 * c;
+            vi += v[m] as f64 * s;
+            ir += i[m] as f64 * c;
+            ii += i[m] as f64 * s;
+        }
+        let scale = 2.0 / n as f64;
+        let p_acc = 0.5 * scale * scale * (vr * ir + vi * ii);
+        if !(p_acc > 0.0) || !p_acc.is_finite() {
+            return Some(FarField::unavailable(
+                f_mhz,
+                format!(
+                    "accepted power at {f_mhz:.1} MHz is not positive ({p_acc:.3e} W); \
+                     record too short or frequency outside the source spectrum"
+                ),
+                samples,
+            ));
+        }
+        // 5° grid, matching the FEM pattern convention.
+        let (thetas, phis, u) = ntff.far_field(0, 37, 72);
+        let mut prad = 0.0f64;
+        let mut umax = 0.0f64;
+        let mut at = (0usize, 0usize);
+        let dth = std::f64::consts::PI / 36.0;
+        let dph = 2.0 * std::f64::consts::PI / 72.0;
+        for ti in 0..thetas.len() {
+            let wt = if ti == 0 || ti == thetas.len() - 1 { 0.5 } else { 1.0 };
+            for pi in 0..phis.len() {
+                let uu = u[ti * phis.len() + pi];
+                prad += uu * thetas[ti].sin() * wt * dth * dph;
+                if uu > umax {
+                    umax = uu;
+                    at = (ti, pi);
+                }
+            }
+        }
+        if !(prad > 0.0) || !prad.is_finite() || !(umax > 0.0) {
+            return Some(FarField::unavailable(
+                f_mhz,
+                format!(
+                    "radiated power is not positive ({prad:.3e} W); record too short \
+                     or frequency outside the source spectrum"
+                ),
+                samples,
+            ));
+        }
+        let flux = ntff.box_flux(0);
+        let gain_grid = |denom: f64| -> Vec<Vec<f64>> {
+            thetas
+                .iter()
+                .enumerate()
+                .map(|(ti, _)| {
+                    phis.iter()
+                        .enumerate()
+                        .map(|(pi, _)| {
+                            let uu = u[ti * phis.len() + pi];
+                            if uu > 0.0 {
+                                10.0 * (4.0 * std::f64::consts::PI * uu / denom).log10()
+                            } else {
+                                -999.0
+                            }
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        let dmax = 4.0 * std::f64::consts::PI * umax / prad;
+        let gmax = 4.0 * std::f64::consts::PI * umax / p_acc;
+        let flux_ratio = flux / prad;
+        let efficiency = prad / p_acc;
+        // A sound NTFF has flux_ratio ≈ 1 (dipole validation:
+        // 0.959) and efficiency ≤ 1. Far outside that, the record
+        // is too short or the frequency is outside the source
+        // spectrum — report the pattern with the measured
+        // magnitude attached, never as a clean number. (A
+        // 2000-step Snyder record gives flux_ratio ≈ 37 and
+        // max gain ≈ −109 dBi: fields have barely reached the box.)
+        let warning = if !(0.85..=1.15).contains(&flux_ratio) || efficiency > 1.0 {
+            Some(format!(
+                "NTFF self-check is off (box flux / radiated power = {flux_ratio:.3}, \
+                 efficiency = {efficiency:.3}); the record is probably too short \
+                 for the fields to have rung down — treat absolute gain as unreliable"
+            ))
+        } else {
+            None
+        };
+        Some(FarField {
+            available: true,
+            message: None,
+            warning,
+            frequency_mhz: f_mhz,
+            theta_deg: thetas.iter().map(|t| t.to_degrees()).collect(),
+            phi_deg: phis.iter().map(|p| p.to_degrees()).collect(),
+            gain_dbi: gain_grid(p_acc),
+            directivity_dbi: gain_grid(prad),
+            max_gain_dbi: Some(10.0 * gmax.log10()),
+            max_gain_theta_deg: Some(thetas[at.0].to_degrees()),
+            max_gain_phi_deg: Some(phis[at.1].to_degrees()),
+            max_directivity_dbi: Some(10.0 * dmax.log10()),
+            radiated_power_w: Some(prad),
+            accepted_power_w: Some(p_acc),
+            radiation_efficiency: Some(efficiency),
+            box_flux_w: Some(flux),
+            flux_ratio: Some(flux_ratio),
+            ntff_samples: samples,
+        })
+    }
+}
+
+/// Derive the Huygens box: the largest box inside the CPML
+/// (12 cells) with one cell to spare, refused when any material
+/// (dielectric or PEC) reaches it — a box cutting through the
+/// substrate/ground under-reads the flux (measured ≈14% low on
+/// the 2026-10-17 Snyder run) and biases gain, so it is an
+/// unavailable-pattern error, never a silent approximation.
+fn derive_ntff_box(
+    grid: &crate::grid::YeeGrid,
+    mat: &Materials,
+) -> Result<NtffBox, String> {
+    let bx = NtffBox {
+        i0: 13,
+        i1: grid.nx.saturating_sub(13),
+        j0: 13,
+        j1: grid.ny.saturating_sub(13),
+        k0: 13,
+        k1: grid.nz.saturating_sub(13),
+    };
+    if bx.i1 <= bx.i0 + 2 || bx.j1 <= bx.j0 + 2 || bx.k1 <= bx.k0 + 2 {
+        return Err(format!(
+            "grid {}×{}×{} is too small for a Huygens box inside the CPML",
+            grid.nx, grid.ny, grid.nz
+        ));
+    }
+    // Material bounding box over the three E components. A sample
+    // is material when PEC-masked or its Ca/Cb differ from vacuum.
+    // Vacuum Cb = dt/eps0 is the largest Cb in each array
+    // (dielectric scales it down by ~1/eps_r, loss further), and
+    // Ca != 1 marks lossy dielectric; PEC is its own mask.
+    let comps: [(&[f32], &[f32], &[u8]); 3] = [
+        (&mat.ca_x, &mat.cb_x, &mat.pec_x),
+        (&mat.ca_y, &mat.cb_y, &mat.pec_y),
+        (&mat.ca_z, &mat.cb_z, &mat.pec_z),
+    ];
+    // Index layouts (grid.rs): i fastest, then j, then k, for all
+    // three components; dims are the per-component array extents.
+    let dims = [
+        (grid.nx + 1, grid.ny, grid.nz),
+        (grid.nx, grid.ny + 1, grid.nz),
+        (grid.nx, grid.ny, grid.nz + 1),
+    ];
+    let mut lo = [usize::MAX; 3];
+    let mut hi = [0usize; 3];
+    let mut any = false;
+    for (c, (ca, cb, pec)) in comps.iter().enumerate() {
+        let cb_vac = cb.iter().fold(0.0f32, |a, &b| a.max(b));
+        let (d0, d1, _d2) = dims[c];
+        for (idx, ((&ca_v, &cb_v), &pec_v)) in ca.iter().zip(cb.iter()).zip(pec.iter()).enumerate() {
+            if pec_v == 0 && ca_v == 1.0 && cb_v == cb_vac {
+                continue;
+            }
+            any = true;
+            let i = idx % d0;
+            let j = (idx / d0) % d1;
+            let k = idx / (d0 * d1);
+            // Component axes are already (x, y, z) in array order
+            // for all three comps (see grid.rs layout).
+            for (axis, v) in [i, j, k].into_iter().enumerate() {
+                lo[axis] = lo[axis].min(v);
+                hi[axis] = hi[axis].max(v);
+            }
+        }
+    }
+    if !any {
+        return Err("no material in the grid; nothing to enclose".into());
+    }
+    // The box faces must clear the material by at least one cell.
+    let clear = lo[0] > bx.i0 && hi[0] < bx.i1 && lo[1] > bx.j0 && hi[1] < bx.j1 && lo[2] > bx.k0 && hi[2] < bx.k1;
+    if !clear {
+        return Err(format!(
+            "material bounding box x {}..={}, y {}..={}, z {}..={} reaches the \
+             Huygens box (x {}..{}, y {}..{}, z {}..{}) inside the CPML; \
+             a box cutting material biases gain, so no pattern is reported — \
+             increase the domain padding",
+            lo[0], hi[0], lo[1], hi[1], lo[2], hi[2], bx.i0, bx.i1, bx.j0, bx.j1, bx.k0, bx.k1
+        ));
+    }
+    Ok(bx)
 }
 
 /// WebGPU driver descriptor (see [`Session::gpu_descriptor_json`]).
@@ -595,6 +1047,18 @@ struct GpuDescriptor {
     params_words: [u32; 32],
     faces: Vec<GpuFace>,
     buffers: Vec<GpuBuffer>,
+    /// NTFF accumulate parameters, present only when far_field was
+    /// requested and a sound box exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ntff: Option<GpuNtff>,
+}
+
+/// WebGPU NTFF accumulate parameters (slice 6).
+#[derive(Serialize)]
+struct GpuNtff {
+    samples: usize,
+    frequency_hz: f64,
+    omega_dt: f64,
 }
 
 /// One CPML face in the descriptor; `psi_base` / `coeff_base` are
@@ -672,6 +1136,17 @@ fn validate_request(req: &Request) -> Result<(), String> {
     }
     if req.steps > u32::MAX as usize {
         return Err(format!("steps must fit u32, got {}", req.steps));
+    }
+    if let Some(ff) = &req.far_field {
+        if let Some(f) = ff.frequency_mhz {
+            finite("far_field.frequency_mhz", f)?;
+            if f < req.f_start_mhz || f > req.f_stop_mhz {
+                return Err(format!(
+                    "far_field.frequency_mhz ({f}) must lie in the sweep band {}..={}",
+                    req.f_start_mhz, req.f_stop_mhz
+                ));
+            }
+        }
     }
     if let Some(cfl) = req.cfl {
         finite("cfl", cfl)?;
@@ -935,6 +1410,7 @@ mod tests {
             n_freq: 13,
             steps,
             cfl: None,
+            far_field: None,
         }
     }
 
@@ -1342,6 +1818,7 @@ mod tests {
             n_freq: 5,
             steps: 3,
             cfl: None,
+            far_field: None,
         };
         let mut session = Session::new(&req).expect("custom session");
         assert_eq!(session.step_chunk(3), (3, 3));
@@ -1353,5 +1830,131 @@ mod tests {
         let mut bad = req.clone();
         bad.patch.as_mut().unwrap().probe_x_mm = 100.0;
         assert!(Session::new(&bad).is_err());
+    }
+
+    fn far_field_request(steps: usize) -> Request {
+        let mut req = snyder_request(steps);
+        req.far_field = Some(FarFieldRequest { frequency_mhz: None });
+        req
+    }
+
+    #[test]
+    fn far_field_frequency_validation() {
+        for bad in [Some(1000.0), Some(3000.1), Some(f64::NAN), Some(f64::INFINITY)] {
+            let mut req = far_field_request(10);
+            req.far_field = Some(FarFieldRequest { frequency_mhz: bad });
+            assert!(Session::new(&req).is_err(), "freq {bad:?} must reject");
+        }
+        // Band edges are inside.
+        for ok in [1800.0, 2400.0, 3000.0] {
+            let mut req = far_field_request(10);
+            req.far_field = Some(FarFieldRequest { frequency_mhz: Some(ok) });
+            assert!(Session::new(&req).is_ok(), "freq {ok} must accept");
+        }
+    }
+
+    #[test]
+    fn far_field_provisional_none_and_tiny_final_honest() {
+        let mut session = Session::new(&far_field_request(10)).expect("session");
+        assert!(session.ntff.is_some(), "Snyder box must derive: {:?}", session.ntff_error);
+        assert_eq!(session.ntff_freq_mhz, Some(2400.0), "band centre default");
+        assert_eq!(session.step_chunk(4), (4, 10));
+        // Provisional snapshot: no pattern (evaluation is final-only).
+        assert!(session.finish().far_field.is_none());
+        assert_eq!(session.step_chunk(6), (10, 10));
+        assert_eq!(session.ntff.as_ref().unwrap().steps(), 10);
+        let resp = session.finish();
+        let ff = resp.far_field.expect("final far_field present");
+        assert_eq!(ff.frequency_mhz, 2400.0);
+        assert!(ff.ntff_samples > 0);
+        if ff.available {
+            assert_eq!(ff.gain_dbi.len(), 37);
+            assert_eq!(ff.gain_dbi[0].len(), 72);
+            assert!(ff.max_gain_dbi.unwrap().is_finite());
+        } else {
+            // 10 steps cannot carry energy to the box; the refusal
+            // must say why rather than ship a biased pattern.
+            assert!(ff.message.is_some());
+            assert!(ff.gain_dbi.is_empty());
+        }
+        // Without far_field the response omits it entirely.
+        let mut plain = Session::new(&snyder_request(10)).expect("plain");
+        plain.step_chunk(10);
+        assert!(plain.finish().far_field.is_none());
+    }
+
+    #[test]
+    fn far_field_gpu_descriptor_carries_ntff() {
+        let session = Session::new(&far_field_request(10)).expect("session");
+        let json: serde_json::Value =
+            serde_json::from_str(&session.gpu_descriptor_json().expect("descriptor"))
+                .expect("json");
+        let samples = json["ntff"]["samples"].as_u64().expect("ntff.samples") as usize;
+        assert!(samples > 0);
+        assert_eq!(json["ntff"]["frequency_hz"].as_f64().unwrap(), 2.4e9);
+        assert!(json["ntff"]["omega_dt"].as_f64().unwrap() > 0.0);
+        let buffers = json["buffers"].as_array().expect("buffers");
+        let table = buffers.iter().find(|b| b["name"] == "ntff_table").expect("table");
+        assert_eq!(table["len"].as_u64().unwrap() as usize, samples * 14);
+        assert_eq!(table["elem"], "u32");
+        let acc = buffers.iter().find(|b| b["name"] == "ntff_acc").expect("acc");
+        assert_eq!(acc["len"].as_u64().unwrap() as usize, samples * 8);
+        assert_eq!(acc["zero_initial"], true);
+
+        // No far_field: no ntff block, no ntff buffers.
+        let plain = Session::new(&snyder_request(10)).expect("plain");
+        let json: serde_json::Value =
+            serde_json::from_str(&plain.gpu_descriptor_json().expect("descriptor"))
+                .expect("json");
+        assert!(json.get("ntff").is_none());
+        assert!(json["buffers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| !b["name"].as_str().unwrap().starts_with("ntff")));
+    }
+
+    #[test]
+    fn import_ntff_synthetic_pattern_deterministic() {
+        // Deterministic pseudo-random accumulators + a synthetic
+        // port record with positive accepted power: the import path
+        // must produce an available, reproducible pattern. (Physics
+        // validation lives in the dipole/Snyder example runs; this
+        // pins the plumbing and the f32 import contract.)
+        let steps = 2000usize;
+        let make = || {
+            let mut session = Session::new(&far_field_request(steps)).expect("session");
+            let samples = session.ntff.as_ref().unwrap().n_samples();
+            let mut acc = vec![0.0f32; samples * 8];
+            let mut state = 0x1234_5678u32;
+            for x in acc.iter_mut() {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *x = ((state >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 1e-3;
+            }
+            // Port record: V and I in phase at the NTFF frequency.
+            let omega_dt = 2.0 * std::f64::consts::PI * 2.4e9 * session.dt_s;
+            let mut record = Vec::with_capacity(steps * 4);
+            for m in 0..steps {
+                let v = (omega_dt * m as f64).cos() as f32;
+                record.extend_from_slice(&[v, v / 50.0, 0.0, 0.0]);
+            }
+            session.import_probe(&record, 4).expect("probe import");
+            assert!(session.import_ntff(&acc[..acc.len() - 1], steps).is_err());
+            assert!(session.import_ntff(&acc, steps + 1).is_err());
+            assert_eq!(session.import_ntff(&acc, steps).expect("ntff import"), samples);
+            session.finish().far_field.expect("far_field")
+        };
+        let a = make();
+        let b = make();
+        assert!(a.available, "synthetic pattern: {:?}", a.message);
+        assert_eq!(a.gain_dbi.len(), 37);
+        assert_eq!(a.max_gain_dbi, b.max_gain_dbi);
+        assert_eq!(a.flux_ratio, b.flux_ratio);
+        assert!(a.max_directivity_dbi.unwrap() >= a.max_gain_dbi.unwrap() - 40.0);
+        assert!(a.radiation_efficiency.unwrap() > 0.0);
+
+        // Import without far_field requested is an error.
+        let mut plain = Session::new(&snyder_request(10)).expect("plain");
+        assert!(plain.import_ntff(&[0.0; 8], 10).is_err());
     }
 }

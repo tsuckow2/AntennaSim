@@ -25,7 +25,7 @@ export function ScriptEditorPanel() {
   // 100k steps: a 30k record is far too short for a patch ringdown
   // (tail ~0.21, S11min badly understated — measured 2026-12-20);
   // provisional snapshots show progress long before it finishes.
-  const [fdtd, setFdtd] = useState<{ points: number; steps: number; engine: FDTDEngineChoice; cellMm: number; portId: string }>({ points: 61, steps: 100000, engine: "auto", cellMm: 0, portId: "" });
+  const [fdtd, setFdtd] = useState<{ points: number; steps: number; engine: FDTDEngineChoice; cellMm: number; portId: string; farField: boolean }>({ points: 61, steps: 100000, engine: "auto", cellMm: 0, portId: "", farField: true });
   const script = useDslStore((s) => s.script);
   const setScript = useDslStore((s) => s.setScript);
   const status = useDslStore((s) => s.status);
@@ -151,10 +151,14 @@ export function ScriptEditorPanel() {
               {isFdtdRunning ? (
                 <Button size="sm" variant="danger" onClick={cancelFDTD}>Cancel FDTD</Button>
               ) : (
-                <Button size="sm" variant="secondary" disabled={!hasModel || isRunning || ports.length === 0} onClick={() => void runFDTD({ start_mhz: femSweep.start, stop_mhz: femSweep.stop, points: fdtd.points, steps: fdtd.steps, engine: fdtd.engine, cell_size_m: fdtd.cellMm !== 0 ? fdtd.cellMm / 1000 : undefined, port_id: fdtd.portId || ports[0]?.id })}>Run FDTD</Button>
+                <Button size="sm" variant="secondary" disabled={!hasModel || isRunning || ports.length === 0} onClick={() => void runFDTD({ start_mhz: femSweep.start, stop_mhz: femSweep.stop, points: fdtd.points, steps: fdtd.steps, engine: fdtd.engine, cell_size_m: fdtd.cellMm !== 0 ? fdtd.cellMm / 1000 : undefined, port_id: fdtd.portId || ports[0]?.id, far_field: fdtd.farField })}>Run FDTD</Button>
               )}
             </div>
           </div>
+          <label className="flex items-center gap-1.5 text-[11px] text-text-secondary">
+            <input aria-label="FDTD far-field pattern" type="checkbox" checked={fdtd.farField} onChange={(event) => setFdtd({ ...fdtd, farField: event.target.checked })} />
+            Far-field pattern (NTFF at band centre, overlaid on the 3D view)
+          </label>
           {fdtdOnCpu && (
             <p className="text-[11px] text-swr-warning">
               CPU stepping runs at roughly 3 steps/s at a Snyder-class mesh, so the

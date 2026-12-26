@@ -59,6 +59,8 @@ export interface FdtdRunOptions {
   cell_size_m?: number;
   /** Port to drive; omitted = the model's first port. */
   port_id?: string;
+  /** Request the NTFF far-field pattern at band centre (slice 6). */
+  far_field?: boolean;
 }
 
 interface DslState {
@@ -93,6 +95,9 @@ interface DslState {
    * and superseded by the final result on success. */
   fdtdProvisional: FDTDSimulationResult | null;
   fdtdRequestToken: number;
+  /** Which solver produced the newest far-field pattern, for the
+   * 3D overlay precedence (latest completed run wins). */
+  lastPatternEngine: "fem" | "fdtd" | null;
 
   /** Replace the entire script source and reset execution state */
   setScript: (script: string) => void;
@@ -125,6 +130,7 @@ export const useDslStore = create<DslState>((set, get) => ({
   fdtdProgress: null,
   fdtdProvisional: null,
   fdtdRequestToken: 0,
+  lastPatternEngine: null,
 
   setScript: (script) => {
     // A script edit invalidates any FDTD run of the old model. Unlike
@@ -237,7 +243,15 @@ export const useDslStore = create<DslState>((set, get) => ({
         },
       );
       if (get().femRequestToken !== token) return;
-      set({ femStatus: "success", femResult: result, femError: null, femProgress: null });
+      set({
+        femStatus: "success",
+        femResult: result,
+        femError: null,
+        femProgress: null,
+        ...(result.gain_data?.patterns?.length
+          ? { lastPatternEngine: "fem" as const }
+          : {}),
+      });
     } catch (error) {
       if (get().femRequestToken !== token) return;
       if (error instanceof FEMRunAbortedError) {
@@ -281,6 +295,7 @@ export const useDslStore = create<DslState>((set, get) => ({
         ? { cell_size_m: options.cell_size_m }
         : {}),
       ...(options.port_id ? { port_id: options.port_id } : {}),
+      ...(options.far_field ? { far_field: {} } : {}),
     };
     try {
       validateFDTDRequest(request);
@@ -321,6 +336,9 @@ export const useDslStore = create<DslState>((set, get) => ({
         fdtdError: null,
         fdtdProgress: null,
         fdtdProvisional: null,
+        ...(result.far_field?.available
+          ? { lastPatternEngine: "fdtd" as const }
+          : {}),
       });
     } catch (error) {
       if (get().fdtdRequestToken !== token) return;

@@ -3,8 +3,10 @@ import { describe, expect, it } from "vitest";
 import {
   SNYDER_FDTD_PATCH,
   SNYDER_FDTD_PRESET,
+  fdtdFarFieldToNecPattern,
   fdtdResultToFrequencyResults,
   validateFDTDRequest,
+  type FDTDFarField,
   type FDTDSimulationRequest,
   type FDTDSimulationResult,
 } from "../fdtd";
@@ -179,5 +181,84 @@ describe("fdtdResultToFrequencyResults", () => {
       ]),
     );
     expect(points.map((point) => point.frequency_mhz)).toEqual([908]);
+  });
+});
+
+describe("far_field request + pattern adapter (slice 6)", () => {
+  it("accepts far_field at band centre or an in-band frequency", () => {
+    expect(() =>
+      validateFDTDRequest({ ...SNYDER_FDTD_PRESET, far_field: {} }),
+    ).not.toThrow();
+    expect(() =>
+      validateFDTDRequest({
+        ...SNYDER_FDTD_PRESET,
+        far_field: { frequency_mhz: SNYDER_FDTD_PRESET.f_start_mhz },
+      }),
+    ).not.toThrow();
+  });
+
+  it("rejects an out-of-band or non-finite far_field frequency", () => {
+    for (const frequency_mhz of [
+      SNYDER_FDTD_PRESET.f_start_mhz - 1,
+      SNYDER_FDTD_PRESET.f_stop_mhz + 1,
+      Number.NaN,
+    ]) {
+      expect(() =>
+        validateFDTDRequest({ ...SNYDER_FDTD_PRESET, far_field: { frequency_mhz } }),
+      ).toThrow(/far_field/);
+    }
+  });
+
+  const farField = (overrides: Partial<FDTDFarField> = {}): FDTDFarField => ({
+    available: true,
+    frequency_mhz: 2400,
+    theta_deg: [0, 5, 10],
+    phi_deg: [0, 5, 10, 15],
+    gain_dbi: [
+      [1, 2, 3, 4],
+      [5, 6, 7, 8],
+      [9, 10, 11, 12],
+    ],
+    directivity_dbi: [
+      [2, 3, 4, 5],
+      [6, 7, 8, 9],
+      [10, 11, 12, 13],
+    ],
+    max_gain_dbi: 12,
+    max_gain_theta_deg: 10,
+    max_gain_phi_deg: 15,
+    max_directivity_dbi: 13,
+    radiated_power_w: 0.5,
+    accepted_power_w: 1,
+    radiation_efficiency: 0.5,
+    box_flux_w: 0.49,
+    flux_ratio: 0.98,
+    ntff_samples: 1000,
+    ...overrides,
+  });
+
+  it("adapts an available pattern to the NEC PatternData shape", () => {
+    const pattern = fdtdFarFieldToNecPattern(farField());
+    expect(pattern).toEqual({
+      theta_start: 0,
+      theta_step: 5,
+      theta_count: 3,
+      phi_start: 0,
+      phi_step: 5,
+      phi_count: 4,
+      gain_dbi: [
+        [1, 2, 3, 4],
+        [5, 6, 7, 8],
+        [9, 10, 11, 12],
+      ],
+    });
+  });
+
+  it("returns null for unavailable or degenerate patterns", () => {
+    expect(fdtdFarFieldToNecPattern(undefined)).toBeNull();
+    expect(
+      fdtdFarFieldToNecPattern(farField({ available: false, gain_dbi: [] })),
+    ).toBeNull();
+    expect(fdtdFarFieldToNecPattern(farField({ gain_dbi: [[1, 2]] }))).toBeNull();
   });
 });

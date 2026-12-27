@@ -55,6 +55,14 @@ export interface ReferenceMeshOption {
    * trapped the solver on allocation failure.
    */
   airGrading?: boolean;
+  /**
+   * Phone preset: deliberately coarse + few points so a phone finishes
+   * well inside a screen timeout (2026-12-26). Rough, not
+   * literature-grade; auto-selected as the default on phones.
+   */
+  rough?: boolean;
+  /** Optional looser Krylov tolerance for this preset (phone speed). */
+  krylovTolerance?: number;
 }
 
 export interface ReferenceSweepBand {
@@ -102,7 +110,7 @@ export interface ReferenceAntenna {
   standingResult?: string;
   /** Quick-sweep band (modeled entries only). */
   sweepBand?: ReferenceSweepBand;
-  /** Mesh presets, first = quick default (modeled entries only). */
+  /** Mesh presets: Quick first (desktop default), Phone second (phone default), Fine last. */
   meshOptions?: ReferenceMeshOption[];
 }
 
@@ -136,10 +144,12 @@ export const REFERENCE_ANTENNAS: ReferenceAntenna[] = [
       "Campaign FEM (Task 2 pass): 2406.53 MHz (−1.25%), Rin 40.28 Ω, S11min −23.56 dB, bandwidth 51.32 MHz. Campaign FDTD (production keep-out N=24): 2395.5 MHz (−1.70%), Rin 38.45 Ω, S11min −21.21 dB, bandwidth ~50 MHz.",
       "Air-side-z 1.25 refinement is RAM-blocked (~10.4 GB estimated vs ~10.27 GB on Anvil).",
       "Browser Quick mesh (2.5 mm with graded air/board margins, 192,372 tets; re-graded 2026-12-17): S11 dip 2275 MHz (−6.7% vs HFSS; X=0 crossing 2292 MHz), Rin 39.6 Ω at the dip, S11min −14.74 dB, −10 dB bandwidth 44.6 MHz. Coarse-mesh f0 reads low against the Task 2 anchor; Rin/S11/BW are in family. Quick previously meshed uniform air to 1,123,584 tets and trapped the browser solver on allocation failure.",
+      "Phone preset (10 mm air mesh, substrate xy hint kept at 2.5 mm, graded air, 92,400 tets, 5 points, Krylov tol 1e-5; measured 2026-12-26 in Node, classic single-thread WASM): coarsening the substrate xy hint to 3.5 mm or more, or the air mesh to 20 mm, collapses Zin to single digits with no dip in band, so 10 mm/2.5 mm is the coarsest recognizable-dip mesh found. 5-point sweep dip at the 2250 MHz band edge, S11 −14.2 dB, Zin 38.8+j13.5 Ω (Quick dip 2275 MHz, −14.7 dB, Rin 39.6 Ω); 249 s single-thread in Node vs ~79 s for one Quick point at the same tolerance. Rough only.",
     ],
     sweepBand: { startMhz: 2250, stopMhz: 2550 },
     meshOptions: [
       { id: "quick", label: "Quick (2.5 mm)", meshSizeM: 0.0025, steps: 13, airGrading: true },
+      { id: "phone", label: "Phone (fast, rough, 10 mm)", meshSizeM: 0.01, steps: 5, airGrading: true, rough: true, krylovTolerance: 1e-5 },
       { id: "fine", label: "Fine (1.25 mm)", meshSizeM: 0.00125, steps: 25 },
     ],
   },
@@ -170,6 +180,7 @@ export const REFERENCE_ANTENNAS: ReferenceAntenna[] = [
     sweepBand: { startMhz: 2150, stopMhz: 2500 },
     meshOptions: [
       { id: "quick", label: "Quick (2.5 mm)", meshSizeM: 0.0025, steps: 15, airGrading: true },
+      { id: "phone", label: "Phone (fast, rough, 10 mm)", meshSizeM: 0.01, steps: 5, airGrading: true, rough: true, krylovTolerance: 1e-5 },
       { id: "fine", label: "Fine (1.25 mm)", meshSizeM: 0.00125, steps: 29 },
     ],
   },
@@ -231,6 +242,7 @@ export const REFERENCE_ANTENNAS: ReferenceAntenna[] = [
     sweepBand: { startMhz: 2000, stopMhz: 2550 },
     meshOptions: [
       { id: "quick", label: "Quick (4 mm)", meshSizeM: 0.004, steps: 12 },
+      { id: "phone", label: "Phone (fast, rough, 5 mm)", meshSizeM: 0.005, steps: 5, airGrading: true, rough: true, krylovTolerance: 1e-5 },
       { id: "fine", label: "Fine (2 mm)", meshSizeM: 0.002, steps: 23 },
     ],
   },
@@ -519,6 +531,7 @@ export const REFERENCE_ANTENNAS: ReferenceAntenna[] = [
     sweepBand: { startMhz: 5000, stopMhz: 6100 },
     meshOptions: [
       { id: "quick", label: "Quick (1.5 mm)", meshSizeM: 0.0015, steps: 45, dslParams: { xyMm: 1.5 }, airGrading: true },
+      { id: "phone", label: "Phone (fast, rough, 5 mm)", meshSizeM: 0.005, steps: 5, dslParams: { xyMm: 1.5 }, airGrading: true, rough: true, krylovTolerance: 1e-5 },
       { id: "fine", label: "Fine (1.25 mm)", meshSizeM: 0.00125, steps: 89 },
     ],
   },
@@ -543,6 +556,7 @@ export const REFERENCE_ANTENNAS: ReferenceAntenna[] = [
     sweepBand: { startMhz: 850, stopMhz: 960 },
     meshOptions: [
       { id: "quick", label: "Quick (15 mm)", meshSizeM: 0.015, steps: 12 },
+      { id: "phone", label: "Phone (fast, rough, 20 mm)", meshSizeM: 0.02, steps: 5, airGrading: true, rough: true, krylovTolerance: 1e-5 },
       { id: "fine", label: "Fine (7.5 mm)", meshSizeM: 0.0075, steps: 23 },
     ],
   },

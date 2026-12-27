@@ -70,6 +70,11 @@ export interface FEMSimulationRequest {
    * mesh_size_m, exactly the pre-grading mesh.
    */
   mesh_air_grading?: boolean;
+  /**
+   * Krylov solver tolerance. Absent = 1e-7 (the graded default).
+   * Phone presets may loosen it for speed; mesh error dominates there.
+   */
+  krylov_tolerance?: number;
   reference_impedance_ohms: number;
   port_id?: string;
   /**

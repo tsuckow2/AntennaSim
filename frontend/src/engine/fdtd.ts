@@ -36,11 +36,14 @@ export interface FDTDPatchConfig {
 
 /**
  * Which stepping engine runs the record. "auto" (the default) uses
- * WebGPU when the browser exposes it and the CPU WASM session
- * otherwise; the result's `engine` says which one actually ran.
- * "webgpu" requires WebGPU and fails clearly without it — an
- * attempted WebGPU run that fails is never silently replaced by a
- * CPU run. Consumed by the worker; not sent to the Rust module.
+ * WebGPU when the browser exposes it and an adapter is available,
+ * and falls back to the CPU WASM session otherwise (absent
+ * navigator.gpu or a null adapter), labelled on the result via
+ * `fallback_notice`. A WebGPU run that starts and then fails
+ * (device lost, validation error, …) is a clear error with a
+ * retry-on-CPU offer — never a silent CPU substitution.
+ * "webgpu" requires WebGPU and fails clearly without it.
+ * Consumed by the worker; not sent to the Rust module.
  */
 export type FDTDEngineChoice = "auto" | "webgpu" | "wasm";
 
@@ -77,6 +80,13 @@ export interface FDTDSimulationRequest {
   steps: number;
   /** Courant factor override; the module picks its default when omitted. */
   cfl?: number;
+  /**
+   * Explicit user override of the CPU budget cap (slice 4): without
+   * it, a CPU run is shortened to ~30 estimated minutes and the
+   * result carries a `fallback_notice`. Worker-level; not sent to
+   * the Rust module.
+   */
+  allow_long_cpu_run?: boolean;
 }
 
 export interface FDTDFrequencyPoint {
@@ -109,6 +119,15 @@ export interface FDTDSimulationResult {
    * produced before the field existed; readers default to 50.
    */
   reference_impedance_ohms?: number;
+  /**
+   * Worker-attached explanation when the run did not execute
+   * exactly as requested: Auto fell back to CPU (no WebGPU /
+   * no adapter) and/or the CPU budget capped the record.
+   * Absent when the requested engine ran the full record.
+   */
+  fallback_notice?: string;
+  /** Steps originally requested, when the CPU budget capped them. */
+  requested_steps?: number;
 }
 
 /** Error shape the Rust module returns instead of a result. */
@@ -146,6 +165,31 @@ export const SNYDER_FDTD_PRESET: FDTDSimulationRequest = {
   n_freq: 61,
   steps: 30000,
 };
+
+/** Snyder preset grid size, for pre-run duration estimates. */
+export const SNYDER_FDTD_CELLS = 6_328_080;
+
+/** Stage at which an FDTD run failed (worker staged errors). */
+export type FDTDRunStage = "validating" | "loading-native" | "solving";
+
+/**
+ * A staged FDTD run failure, preserving the worker's stage and
+ * whether retrying the same request on the CPU path is a sensible
+ * offer (WebGPU unavailable / device lost / GPU failure). The UI
+ * shows the stage and, when `retryOnCpu`, a Retry-on-CPU button —
+ * the retry is always the user's click, never automatic.
+ */
+export class FDTDRunError extends Error {
+  stage: FDTDRunStage;
+  retryOnCpu: boolean;
+
+  constructor(stage: FDTDRunStage, message: string, retryOnCpu = false) {
+    super(message);
+    this.name = "FDTDRunError";
+    this.stage = stage;
+    this.retryOnCpu = retryOnCpu;
+  }
+}
 
 /** Thrown when a browser FDTD run is cancelled or times out. */
 export class FDTDRunAbortedError extends Error {
@@ -197,6 +241,12 @@ export function validateFDTDRequest(request: FDTDSimulationRequest): void {
   }
   if (cfl !== undefined && (!Number.isFinite(cfl) || cfl <= 0 || cfl > 1)) {
     throw new Error("FDTD cfl must be in (0, 1]");
+  }
+  if (
+    request.allow_long_cpu_run !== undefined &&
+    typeof request.allow_long_cpu_run !== "boolean"
+  ) {
+    throw new Error("FDTD allow_long_cpu_run must be a boolean");
   }
   if (request.patch) {
     const patch = request.patch;

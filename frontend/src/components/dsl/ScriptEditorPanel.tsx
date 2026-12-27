@@ -11,7 +11,12 @@ import { useCallback, useState } from "react";
 import { Button } from "../ui/Button";
 import { useDslStore } from "../../stores/dslStore";
 import { EXAMPLE_SCRIPTS, exampleForSource } from "../../data/exampleScripts";
-import type { FDTDEngineChoice } from "../../engine/fdtd";
+import { SNYDER_FDTD_CELLS, type FDTDEngineChoice } from "../../engine/fdtd";
+import {
+  estimateFdtdSeconds,
+  formatFdtdDuration,
+  planFdtdCpuRun,
+} from "../../engine/fdtd-fallback";
 import type { ScriptDiagnostic } from "../../dsl/executor";
 import type { IRDiagnostic } from "../../dsl/model-ir";
 
@@ -46,6 +51,9 @@ export function ScriptEditorPanel() {
   const ports = result?.ir?.ports ?? [];
   const webgpuAvailable = typeof navigator !== "undefined" && "gpu" in navigator;
   const fdtdOnCpu = fdtd.engine === "wasm" || (fdtd.engine === "auto" && !webgpuAvailable);
+  // Pre-run estimate at a Snyder-class mesh; the worker applies the
+  // CPU budget cap against the model's actual cell count.
+  const fdtdCpuPlan = planFdtdCpuRun({ cells: SNYDER_FDTD_CELLS, requestedSteps: fdtd.steps });
 
   const handleChange = useCallback(
     (e: React.ChangeEvent<HTMLTextAreaElement>) => setScript(e.target.value),
@@ -188,7 +196,7 @@ export function ScriptEditorPanel() {
           <div className="grid grid-cols-3 gap-1">
             <label className="text-[10px] text-text-secondary">Points<input aria-label="FDTD frequency points" type="number" min={1} max={2001} value={fdtd.points} onChange={(event) => setFdtd({ ...fdtd, points: Number(event.target.value) })} className="w-full bg-background border border-border rounded px-1 py-1 text-xs" /></label>
             <label className="text-[10px] text-text-secondary">Steps<input aria-label="FDTD time steps" type="number" min={1} step={1000} value={fdtd.steps} onChange={(event) => setFdtd({ ...fdtd, steps: Number(event.target.value) })} className="w-full bg-background border border-border rounded px-1 py-1 text-xs" /></label>
-            <label className="text-[10px] text-text-secondary">Engine<select aria-label="FDTD engine" value={fdtd.engine} onChange={(event) => setFdtd({ ...fdtd, engine: event.target.value as FDTDEngineChoice })} className="w-full bg-background border border-border rounded px-1 py-1 text-xs"><option value="auto">Auto</option><option value="webgpu">WebGPU</option><option value="wasm">CPU WASM</option></select></label>
+            <label className="text-[10px] text-text-secondary">Engine<select aria-label="FDTD engine" value={fdtd.engine} onChange={(event) => setFdtd({ ...fdtd, engine: event.target.value as FDTDEngineChoice })} className="w-full bg-background border border-border rounded px-1 py-1 text-xs"><option value="auto">Auto (WebGPU, else CPU)</option><option value="webgpu">WebGPU only</option><option value="wasm">CPU WASM only</option></select></label>
             <label className="text-[10px] text-text-secondary">Cell mm (0=auto)<input aria-label="FDTD cell size mm" type="number" min={0} step={0.1} value={fdtd.cellMm} onChange={(event) => setFdtd({ ...fdtd, cellMm: Number(event.target.value) })} className="w-full bg-background border border-border rounded px-1 py-1 text-xs" /></label>
             <label className="text-[10px] text-text-secondary">Port<select aria-label="FDTD port" value={fdtd.portId || ports[0]?.id || ""} onChange={(event) => setFdtd({ ...fdtd, portId: event.target.value })} className="w-full bg-background border border-border rounded px-1 py-1 text-xs"><option value="" disabled>Select port</option>{ports.map((port) => <option key={port.id} value={port.id}>{port.id}</option>)}</select></label>
             <div className="flex items-end">
@@ -199,12 +207,18 @@ export function ScriptEditorPanel() {
               )}
             </div>
           </div>
-          {fdtdOnCpu && (
+          {fdtdOnCpu ? (
             <p className="text-[11px] text-swr-warning">
-              CPU stepping runs at roughly 3 steps/s at a Snyder-class mesh, so the
-              default 100,000-step record takes hours — lower the step count for a
-              quick look, and treat short-record results as approximate.
-              {fdtd.engine === "auto" && !webgpuAvailable ? " This browser does not expose WebGPU, so Auto falls back to the CPU path." : ""}
+              CPU stepping at a Snyder-class mesh: {fdtd.steps.toLocaleString()} steps
+              would take ~{formatFdtdDuration(fdtdCpuPlan.requestedEstimatedSeconds)}
+              {fdtdCpuPlan.capped
+                ? `, so the CPU budget caps the record (~30 min estimated, actual cap from the model's cell count); short-record S11/bandwidth are approximate, and an uncapped re-run is offered after.`
+                : "."}
+              {fdtd.engine === "auto" && !webgpuAvailable ? " This browser does not expose WebGPU, so Auto falls back to the CPU path (labelled on the result)." : ""}
+            </p>
+          ) : (
+            <p className="text-[11px] text-text-secondary">
+              Estimated WebGPU time at a Snyder-class mesh: ~{formatFdtdDuration(estimateFdtdSeconds(SNYDER_FDTD_CELLS, fdtd.steps, "fdtd-webgpu"))} for {fdtd.steps.toLocaleString()} steps (hardware varies).
             </p>
           )}
           {fdtdStatus === "cancelled" && <p className="text-[11px] text-text-secondary">FDTD run cancelled; last provisional result is stale.</p>}

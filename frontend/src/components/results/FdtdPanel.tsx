@@ -15,10 +15,18 @@ import { cancelBrowserFDTD, runBrowserFDTD } from "../../engine/wasm";
 import type { FDTDProgressInfo } from "../../engine/wasm";
 import {
   FDTDRunAbortedError,
+  FDTDRunError,
+  SNYDER_FDTD_CELLS,
   SNYDER_FDTD_PRESET,
   type FDTDEngineChoice,
   type FDTDSimulationResult,
 } from "../../engine/fdtd";
+import {
+  estimateFdtdSeconds,
+  fdtdEngineLabel,
+  formatFdtdDuration,
+  planFdtdCpuRun,
+} from "../../engine/fdtd-fallback";
 import {
   applyFdtdProgress,
   cancelFdtdRun,
@@ -115,7 +123,7 @@ export function ProvisionalSummary({
       result={result}
       heading={cancelled ? "Provisional (cancelled)" : "Provisional (live)"}
       detail={
-        `${result.engine} · ${result.steps.toLocaleString()}${ofTotal} steps · ` +
+        `${fdtdEngineLabel(result.engine)} · ${result.steps.toLocaleString()}${ofTotal} steps · ` +
         `tail ${result.tail_ratio.toExponential(2)} — ${provisionalGuidance(result)}`
       }
     />
@@ -129,13 +137,21 @@ export function FdtdPanel() {
   const [run, setRun] = useState<FdtdPanelRun>({ status: "idle" });
   const cancelRequestedRef = useRef(false);
 
-  const runSnyder = useCallback(async () => {
+  const runSnyder = useCallback(async (overrides?: {
+    engine?: FDTDEngineChoice;
+    allowLongCpuRun?: boolean;
+  }) => {
     cancelRequestedRef.current = false;
     setRun({ status: "running", progress: null });
     const startedAt = performance.now();
     try {
       const result = await runBrowserFDTD(
-        { ...SNYDER_FDTD_PRESET, steps, engine },
+        {
+          ...SNYDER_FDTD_PRESET,
+          steps,
+          engine: overrides?.engine ?? engine,
+          ...(overrides?.allowLongCpuRun ? { allow_long_cpu_run: true } : {}),
+        },
         (progress) => {
           setRun((prev) => applyFdtdProgress(prev, progress));
         },
@@ -147,7 +163,12 @@ export function FdtdPanel() {
         return;
       }
       const message = error instanceof Error ? error.message : String(error);
-      setRun((prev) => failFdtdRun(prev, message));
+      setRun((prev) =>
+        failFdtdRun(prev, message, {
+          stage: error instanceof FDTDRunError ? error.stage : undefined,
+          retryOnCpu: error instanceof FDTDRunError && error.retryOnCpu,
+        }),
+      );
     }
   }, [steps, engine]);
 
@@ -159,11 +180,22 @@ export function FdtdPanel() {
   const running = run.status === "running";
   const headerEngine =
     run.status === "done"
-      ? run.result.engine
+      ? fdtdEngineLabel(run.result.engine)
       : (run.status === "running" || run.status === "cancelled" || run.status === "error") &&
           run.provisional
-        ? run.provisional.engine
+        ? fdtdEngineLabel(run.provisional.engine)
         : "fdtd";
+  const onCpu = engine === "wasm" || (engine === "auto" && !webgpuAvailable);
+  const cpuPlan = planFdtdCpuRun({ cells: SNYDER_FDTD_CELLS, requestedSteps: steps });
+  const estimateText = onCpu
+    ? cpuPlan.capped
+      ? `Estimated CPU time for ${steps.toLocaleString()} steps is ~${formatFdtdDuration(cpuPlan.requestedEstimatedSeconds)}, ` +
+        `so the CPU budget will cap the record at ${cpuPlan.steps.toLocaleString()} steps ` +
+        `(~${formatFdtdDuration(cpuPlan.estimatedSeconds)}); short-record S11/bandwidth are approximate. ` +
+        "After a capped run you can re-run uncapped explicitly."
+      : `Estimated CPU time: ~${formatFdtdDuration(cpuPlan.estimatedSeconds)} for ${steps.toLocaleString()} steps.`
+    : `Estimated WebGPU time: ~${formatFdtdDuration(estimateFdtdSeconds(SNYDER_FDTD_CELLS, steps, "fdtd-webgpu"))} ` +
+      `for ${steps.toLocaleString()} steps on a desktop-class GPU (hardware varies).`;
 
   return (
     <section className="rounded-lg border border-border bg-surface p-4 mb-6">
@@ -176,13 +208,11 @@ export function FdtdPanel() {
         1.575 mm FR-4, εr 4.4) in your browser,{" "}
         {SNYDER_FDTD_PRESET.f_start_mhz}–{SNYDER_FDTD_PRESET.f_stop_mhz} MHz.
         HFSS reference: 2437 MHz, 50 Ω, 54 MHz bandwidth.{" "}
-        {engine === "webgpu" || (engine === "auto" && webgpuAvailable)
-          ? "WebGPU stepping is the interactive path — the full 30,000-step record runs in seconds to minutes on a discrete GPU."
-          : "CPU WASM stepping runs at roughly 3 steps/s at this mesh, so the default 30,000-step record takes hours — lower the step count for a quick look, and treat short-record results as approximate."}{" "}
+        {estimateText}{" "}
         Provisional results update live while stepping; cancel any time and
         the last provisional stays visible.
         {engine === "auto" && !webgpuAvailable
-          ? " This browser does not expose WebGPU, so Auto falls back to the CPU path."
+          ? " This browser does not expose WebGPU, so Auto falls back to the CPU path (labelled on the result)."
           : ""}
       </p>
 
@@ -207,9 +237,9 @@ export function FdtdPanel() {
             disabled={running}
             className="bg-surface border border-border rounded px-2 py-1 text-sm text-text-primary"
           >
-            <option value="auto">Auto</option>
-            <option value="webgpu">WebGPU</option>
-            <option value="wasm">CPU WASM</option>
+            <option value="auto">Auto (WebGPU, else CPU)</option>
+            <option value="webgpu">WebGPU only</option>
+            <option value="wasm">CPU WASM only</option>
           </select>
         </label>
         <button
@@ -237,8 +267,25 @@ export function FdtdPanel() {
             Cancelled{run.progress ? ` at ${run.progress.stepsDone.toLocaleString()} / ${run.progress.stepsTotal.toLocaleString()} steps` : ""}.
           </span>
         )}
-        {run.status === "error" && <span className="text-sm text-bad">{run.message}</span>}
+        {run.status === "error" && (
+          <span className="text-sm text-bad">
+            {run.stage ? `[${run.stage}] ` : ""}{run.message}
+          </span>
+        )}
+        {run.status === "error" && run.retryOnCpu && (
+          <button
+            type="button"
+            onClick={() => void runSnyder({ engine: "wasm" })}
+            className="rounded-md border border-accent/40 bg-accent/10 px-3 py-1.5 text-sm font-medium text-accent"
+          >
+            Retry on CPU
+          </button>
+        )}
       </div>
+      {(run.status === "running" || run.status === "cancelled" || run.status === "error") &&
+        run.notice && (
+          <p className="text-xs text-swr-warning mt-2">{run.notice}</p>
+        )}
 
       {run.status === "running" && run.provisional && (
         <ProvisionalSummary
@@ -257,12 +304,24 @@ export function FdtdPanel() {
         <ProvisionalSummary result={run.provisional} stepsTotal={null} />
       )}
 
+      {run.status === "done" && run.result.fallback_notice && (
+        <p className="text-xs text-swr-warning mt-2">{run.result.fallback_notice}</p>
+      )}
+      {run.status === "done" && run.result.requested_steps && (
+        <button
+          type="button"
+          onClick={() => void runSnyder({ engine: "wasm", allowLongCpuRun: true })}
+          className="mt-2 rounded-md border border-border px-3 py-1.5 text-sm text-text-secondary hover:text-text-primary"
+        >
+          Re-run uncapped on CPU ({run.result.requested_steps.toLocaleString()} steps, hours)
+        </button>
+      )}
       {run.status === "done" && (
         <ResultSummary
           result={run.result}
           heading="Measured (this run)"
           detail={
-            `${run.result.engine} · ${(run.elapsedMs / 1000).toFixed(1)} s · ` +
+            `${fdtdEngineLabel(run.result.engine)} (${run.result.engine}) · ${(run.elapsedMs / 1000).toFixed(1)} s · ` +
             `${run.result.cells.toLocaleString()} cells · ` +
             `${run.result.steps.toLocaleString()} steps · tail ` +
             `${run.result.tail_ratio.toExponential(2)}`

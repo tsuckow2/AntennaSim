@@ -24,6 +24,7 @@ import {
 } from "../engine/fem";
 import {
   FDTDRunAbortedError,
+  FDTDRunError,
   validateFDTDRequest,
   type FDTDEngineChoice,
   type FDTDSimulationRequest,
@@ -59,6 +60,8 @@ export interface FdtdRunOptions {
   cell_size_m?: number;
   /** Port to drive; omitted = the model's first port. */
   port_id?: string;
+  /** Explicit override of the CPU budget cap (slice 4). */
+  allow_long_cpu_run?: boolean;
 }
 
 interface DslState {
@@ -93,6 +96,14 @@ interface DslState {
    * and superseded by the final result on success. */
   fdtdProvisional: FDTDSimulationResult | null;
   fdtdRequestToken: number;
+  /** Fallback/budget notice for the current/last run, when labelled. */
+  fdtdNotice: string | null;
+  /** Stage the last run failed at, when reported. */
+  fdtdErrorStage: string | null;
+  /** Offer a user-clicked CPU retry (GPU failure). */
+  fdtdRetryOnCpu: boolean;
+  /** Options of the last run, for retry-on-CPU / uncapped re-run. */
+  fdtdLastOptions: FdtdRunOptions | null;
 
   /** Replace the entire script source and reset execution state */
   setScript: (script: string) => void;
@@ -106,6 +117,8 @@ interface DslState {
   cancelFEM: () => void;
   runFDTD: (options: FdtdRunOptions) => Promise<void>;
   cancelFDTD: () => void;
+  /** Re-run the last FDTD options on CPU (user-clicked retry). */
+  retryFDTDOnCpu: (allowLongCpuRun?: boolean) => Promise<void>;
 }
 
 export const useDslStore = create<DslState>((set, get) => ({
@@ -125,6 +138,10 @@ export const useDslStore = create<DslState>((set, get) => ({
   fdtdProgress: null,
   fdtdProvisional: null,
   fdtdRequestToken: 0,
+  fdtdNotice: null,
+  fdtdErrorStage: null,
+  fdtdRetryOnCpu: false,
+  fdtdLastOptions: null,
 
   setScript: (script) => {
     // A script edit invalidates any FDTD run of the old model. Unlike
@@ -149,6 +166,10 @@ export const useDslStore = create<DslState>((set, get) => ({
       fdtdError: null,
       fdtdProgress: null,
       fdtdRequestToken: state.fdtdRequestToken + 1,
+      fdtdNotice: null,
+      fdtdErrorStage: null,
+      fdtdRetryOnCpu: false,
+      fdtdLastOptions: null,
     }));
   },
 
@@ -281,6 +302,7 @@ export const useDslStore = create<DslState>((set, get) => ({
         ? { cell_size_m: options.cell_size_m }
         : {}),
       ...(options.port_id ? { port_id: options.port_id } : {}),
+      ...(options.allow_long_cpu_run ? { allow_long_cpu_run: true } : {}),
     };
     try {
       validateFDTDRequest(request);
@@ -298,6 +320,10 @@ export const useDslStore = create<DslState>((set, get) => ({
       fdtdProgress: null,
       fdtdProvisional: null,
       fdtdRequestToken: token,
+      fdtdNotice: null,
+      fdtdErrorStage: null,
+      fdtdRetryOnCpu: false,
+      fdtdLastOptions: options,
     });
     try {
       // FDTD always runs in the browser via the FDTD worker (Rust
@@ -312,6 +338,7 @@ export const useDslStore = create<DslState>((set, get) => ({
           ...(progress.provisional
             ? { fdtdProvisional: progress.provisional }
             : {}),
+          ...(progress.notice ? { fdtdNotice: progress.notice } : {}),
         });
       });
       if (get().fdtdRequestToken !== token) return;
@@ -321,6 +348,8 @@ export const useDslStore = create<DslState>((set, get) => ({
         fdtdError: null,
         fdtdProgress: null,
         fdtdProvisional: null,
+        fdtdNotice: result.fallback_notice ?? null,
+        fdtdRetryOnCpu: false,
       });
     } catch (error) {
       if (get().fdtdRequestToken !== token) return;
@@ -333,8 +362,19 @@ export const useDslStore = create<DslState>((set, get) => ({
       set({
         fdtdStatus: "error",
         fdtdError: error instanceof Error ? error.message : String(error),
+        fdtdErrorStage: error instanceof FDTDRunError ? error.stage : null,
+        fdtdRetryOnCpu: error instanceof FDTDRunError && error.retryOnCpu,
       });
     }
+  },
+  retryFDTDOnCpu: async (allowLongCpuRun = false) => {
+    const last = get().fdtdLastOptions;
+    if (!last || get().fdtdStatus === "running") return;
+    await get().runFDTD({
+      ...last,
+      engine: "wasm",
+      ...(allowLongCpuRun ? { allow_long_cpu_run: true } : {}),
+    });
   },
   cancelFDTD: () => {
     if (get().fdtdStatus !== "running") return;

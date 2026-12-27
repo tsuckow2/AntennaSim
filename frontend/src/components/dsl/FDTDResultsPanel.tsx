@@ -15,6 +15,7 @@ import {
   fdtdResultToFrequencyResults,
   type FDTDSimulationResult,
 } from "../../engine/fdtd";
+import { fdtdEngineLabel } from "../../engine/fdtd-fallback";
 import type { FDTDProgressInfo } from "../../engine/wasm";
 
 function progressText(progress: FDTDProgressInfo | null): string {
@@ -32,7 +33,7 @@ function headerText(result: FDTDSimulationResult): string {
   // reference_impedance_ohms is absent on pre-contract results.
   const z0 = result.reference_impedance_ohms ?? 50;
   return (
-    `${result.engine} · ${result.cells.toLocaleString()} cells · ` +
+    `${fdtdEngineLabel(result.engine)} (${result.engine}) · ${result.cells.toLocaleString()} cells · ` +
     `${result.steps.toLocaleString()} steps · ` +
     `tail ${result.tail_ratio.toExponential(2)} · Z0 = ${z0} ohms`
   );
@@ -44,19 +45,33 @@ export function FDTDResultsPanel() {
   const fdtdError = useDslStore((state) => state.fdtdError);
   const fdtdProgress = useDslStore((state) => state.fdtdProgress);
   const fdtdProvisional = useDslStore((state) => state.fdtdProvisional);
+  const fdtdNotice = useDslStore((state) => state.fdtdNotice);
+  const fdtdErrorStage = useDslStore((state) => state.fdtdErrorStage);
+  const fdtdRetryOnCpu = useDslStore((state) => state.fdtdRetryOnCpu);
+  const retryFDTDOnCpu = useDslStore((state) => state.retryFDTDOnCpu);
 
   if (fdtdStatus === "idle" && !fdtdResult && !fdtdProvisional) return null;
   if (fdtdStatus === "running" && !fdtdProvisional) {
     return (
       <div className="p-3 text-xs text-text-secondary">
         FDTD run in progress — {progressText(fdtdProgress)}...
+        {fdtdNotice && <p className="text-swr-warning mt-1">{fdtdNotice}</p>}
       </div>
     );
   }
   if (fdtdStatus === "error" && !fdtdResult && !fdtdProvisional) {
     return (
       <div className="p-3 text-xs text-swr-bad">
-        FDTD run failed: {fdtdError}
+        FDTD run failed{fdtdErrorStage ? ` [${fdtdErrorStage}]` : ""}: {fdtdError}
+        {fdtdRetryOnCpu && (
+          <button
+            type="button"
+            onClick={() => void retryFDTDOnCpu()}
+            className="ml-2 rounded border border-accent/40 bg-accent/10 px-2 py-0.5 text-accent"
+          >
+            Retry on CPU
+          </button>
+        )}
       </div>
     );
   }
@@ -84,8 +99,29 @@ export function FDTDResultsPanel() {
       )}
       {fdtdStatus === "error" && fdtdError && (
         <p className="text-[11px] text-swr-bad mt-1">
-          FDTD run failed: {fdtdError}
+          FDTD run failed{fdtdErrorStage ? ` [${fdtdErrorStage}]` : ""}: {fdtdError}
+          {fdtdRetryOnCpu && (
+            <button
+              type="button"
+              onClick={() => void retryFDTDOnCpu()}
+              className="ml-2 rounded border border-accent/40 bg-accent/10 px-2 py-0.5 text-accent"
+            >
+              Retry on CPU
+            </button>
+          )}
         </p>
+      )}
+      {fdtdNotice && (
+        <p className="text-[11px] text-swr-warning mt-1">{fdtdNotice}</p>
+      )}
+      {fdtdStatus === "success" && display.requested_steps && (
+        <button
+          type="button"
+          onClick={() => void retryFDTDOnCpu(true)}
+          className="mt-1 rounded border border-border px-2 py-0.5 text-[11px] text-text-secondary hover:text-text-primary"
+        >
+          Re-run uncapped on CPU ({display.requested_steps.toLocaleString()} steps, hours)
+        </button>
       )}
       {fdtdStatus === "cancelled" && (
         <p className="text-[11px] text-text-secondary mt-1">

@@ -92,13 +92,15 @@ describe("fdtd gpu wasm contract (real artifact, fake device)", () => {
       }
       const { device } = makeFakeGpu({ recordData });
       const progress: Array<[number, number]> = [];
-      const record = await runFdtdWebGPU(
+      const { record } = await runFdtdWebGPU(
         device,
         descriptor,
         (entry) =>
           entry.elem === "u8"
             ? new Uint8Array(exports.memory.buffer, entry.ptr, entry.len)
-            : new Float32Array(exports.memory.buffer, entry.ptr, entry.len),
+            : entry.elem === "u32"
+              ? new Uint32Array(exports.memory.buffer, entry.ptr, entry.len)
+              : new Float32Array(exports.memory.buffer, entry.ptr, entry.len),
         { chunkSteps: 64, onProgress: (done, total) => progress.push([done, total]) },
       );
       expect(record).toHaveLength(4 * STEPS);

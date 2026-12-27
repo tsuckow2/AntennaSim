@@ -291,6 +291,53 @@ impl Ntff {
         self.samples.len()
     }
 
+    /// Steps accumulated so far.
+    pub fn steps(&self) -> usize {
+        self.steps
+    }
+
+    /// DFT frequencies (Hz), in accumulator order.
+    pub fn freqs(&self) -> &[f64] {
+        &self.freqs
+    }
+
+    /// Packed per-sample gather table for the WebGPU accumulate
+    /// kernel (`SHADER_NTFF` in gpu.rs): 14 u32 per sample —
+    /// `[e_a×4, e_b×4, h_a×2, h_b×2, axis_a, axis_b]`, where the
+    /// indices address the component field arrays (ex/ey/ez for E,
+    /// hx/hy/hz for H, chosen by axis 0/1/2) and the kernel applies
+    /// the same fixed weights as the CPU gather (E ¼, H ½ — every
+    /// gather in `new` is a plain average).
+    pub fn gpu_table(&self) -> Vec<u32> {
+        fn axis(v: [f64; 3]) -> u32 {
+            if v[0] != 0.0 {
+                0
+            } else if v[1] != 0.0 {
+                1
+            } else {
+                2
+            }
+        }
+        let mut out = Vec::with_capacity(self.samples.len() * 14);
+        for s in &self.samples {
+            for g in [&s.e_a, &s.e_b] {
+                for &(ix, w) in g.iter() {
+                    debug_assert_eq!(w, 0.25);
+                    out.push(ix as u32);
+                }
+            }
+            for g in [&s.h_a, &s.h_b] {
+                for &(ix, w) in g.iter() {
+                    debug_assert_eq!(w, 0.5);
+                    out.push(ix as u32);
+                }
+            }
+            out.push(axis(s.a));
+            out.push(axis(s.b));
+        }
+        out
+    }
+
     /// Checkpoint export: (steps, accumulator re/im flattened in
     /// [freq][sample][comp] order). For long NTFF runs that must
     /// survive process/machine restarts.

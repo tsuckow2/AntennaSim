@@ -283,6 +283,41 @@ describe("dslStore FDTD", () => {
     expect(uncappedRequest.allow_long_cpu_run).toBe(true);
   });
 
+  it("threads far_field into the request and marks the pattern source", async () => {
+    const final: FDTDSimulationResult = {
+      ...fdtdResult(30000),
+      far_field: {
+        available: true,
+        frequency_mhz: 908,
+        theta_deg: [0, 5],
+        phi_deg: [0, 5],
+        gain_dbi: [[1, 2], [3, 4]],
+        directivity_dbi: [[2, 3], [4, 5]],
+        max_gain_dbi: 4,
+        max_gain_theta_deg: 5,
+        max_gain_phi_deg: 5,
+        max_directivity_dbi: 5,
+        radiated_power_w: 0.5,
+        accepted_power_w: 1,
+        radiation_efficiency: 0.5,
+        box_flux_w: 0.49,
+        flux_ratio: 0.98,
+        ntff_samples: 1000,
+      },
+    };
+    runBrowserFDTDMock.mockResolvedValue(final);
+    await useDslStore.getState().runFDTD({ ...options, far_field: true });
+    const request = runBrowserFDTDMock.mock.calls[0]?.[0] as FDTDSimulationRequest;
+    expect(request.far_field).toEqual({});
+    expect(useDslStore.getState().lastPatternEngine).toBe("fdtd");
+
+    // Without the option, no far_field is requested.
+    runBrowserFDTDMock.mockResolvedValue(fdtdResult(30000));
+    await useDslStore.getState().runFDTD(options);
+    const plain = runBrowserFDTDMock.mock.calls[1]?.[0] as FDTDSimulationRequest;
+    expect(plain).not.toHaveProperty("far_field");
+  });
+
   it("cancelFDTD is a no-op when nothing is running", () => {
     useDslStore.getState().cancelFDTD();
     expect(cancelBrowserFDTDMock).not.toHaveBeenCalled();

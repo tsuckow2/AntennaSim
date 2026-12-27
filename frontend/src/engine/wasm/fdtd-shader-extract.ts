@@ -2,7 +2,7 @@
  * WGSL extraction from the Rust source of truth (`wasm/fdtd/src/gpu.rs`).
  *
  * This is a faithful port of `webgpu-bench/build/gen_shaders.py`, the
- * extraction the WebGPU bench has run at ~1,000 Mcell/s: pull the five
+ * extraction the WebGPU bench has run at ~1,000 Mcell/s: pull the six
  * `SHADER_*` WGSL modules out of gpu.rs, renumber `@group` by binding
  * class (fields/params -> 0, materials/pec -> 1, cpml -> 2, misc -> 3)
  * so each entry point stays within WebGPU's storage-buffer-per-stage
@@ -33,6 +33,7 @@ export const FDTD_SHADER_MODULES = [
   ["cpml", "SHADER_CPML"],
   ["damp", "SHADER_DAMP"],
   ["misc", "SHADER_MISC"],
+  ["ntff", "SHADER_NTFF"],
 ] as const;
 
 export type FDTDShaderModuleKey = (typeof FDTD_SHADER_MODULES)[number][0];
@@ -81,6 +82,7 @@ const BINDING_GROUP: Readonly<Record<number, number>> = (() => {
   for (const b of [29, 30, 31]) group[b] = 3; // graded z-mesh: dzc/idzc/idzn
   for (const b of [32, 33, 34, 35, 36, 37]) group[b] = 3; // graded x/y-mesh
   for (const b of [38, 39, 40, 41]) group[b] = 3; // port-field probe indices
+  for (const b of [42, 43, 44]) group[b] = 3; // NTFF table/accumulator/params (slice 6)
   return group;
 })();
 
@@ -95,6 +97,7 @@ const ENTRY_POINTS = new Set([
   "wire_update", "wire_deposit",
   "pec_ex", "pec_ey", "pec_ez",
   "source_step",
+  "ntff_accumulate",
 ]);
 
 function extractConst(src: string, name: string): string {
@@ -129,12 +132,28 @@ function parseDecls(src: string): Record<string, FDTDShaderDecl> {
           `classify it in fdtd-shader-extract.ts (and webgpu-bench/build/gen_shaders.py)`,
       );
     }
-    decl[m[4] as string] = {
+    const entry = {
       binding,
       group,
       kind: m[2] as string,
       rw: m[3] === "read_write",
     };
+    const prev = decl[m[4] as string];
+    if (
+      prev &&
+      (prev.binding !== entry.binding ||
+        prev.group !== entry.group ||
+        prev.kind !== entry.kind ||
+        prev.rw !== entry.rw)
+    ) {
+      // Layouts derive from this one table, so a variable must be
+      // declared identically in every module that binds it.
+      throw new Error(
+        `gpu.rs WGSL variable ${m[4]} redeclared inconsistently ` +
+          `(${JSON.stringify(prev)} vs ${JSON.stringify(entry)})`,
+      );
+    }
+    decl[m[4] as string] = entry;
   }
   return decl;
 }

@@ -85,7 +85,7 @@ describe("fdtd-gpu buffer planning", () => {
 describe("fdtd-gpu entry/layout planning", () => {
   it("source_step binds 14 storage buffers across groups 0/1/3", () => {
     const entries = planFdtdGpuEntries();
-    expect(entries).toHaveLength(18);
+    expect(entries).toHaveLength(19);
     expect(entries.map((e) => e.entry)).not.toContain("damp_ex");
     const source = entries.find((e) => e.entry === "source_step");
     expect(source?.storageBufferCount).toBe(14);
@@ -234,7 +234,7 @@ describe("fdtd-gpu run (mock device)", () => {
     const gpuDevice = await acquireFdtdGpuDevice(gpu, descriptor);
     const uploaded: Array<{ name: string }> = [];
     const progress: Array<[number, number]> = [];
-    const record = await runFdtdWebGPU(
+    const { record } = await runFdtdWebGPU(
       gpuDevice,
       descriptor,
       makeUploadSource(uploaded as never[]),
@@ -259,11 +259,11 @@ describe("fdtd-gpu run (mock device)", () => {
       device.dispatches[0]?.bindGroups.every((b) => b.dynamicOffsets === undefined),
     ).toBe(true);
 
-    // Shader modules: h/e/cpml/misc compiled, damp never touched.
+    // Shader modules: h/e/cpml/misc/ntff compiled, damp never touched.
     expect(device.shaderModules.map((m) => m.label).sort()).toEqual([
-      "fdtd-cpml", "fdtd-e", "fdtd-h", "fdtd-misc",
+      "fdtd-cpml", "fdtd-e", "fdtd-h", "fdtd-misc", "fdtd-ntff",
     ]);
-    expect(device.pipelines).toHaveLength(18);
+    expect(device.pipelines).toHaveLength(19);
 
     // Uniform uploads.
     const paramsWrite = device.writes.find((w) => w.bufferLabel === "fdtd-p");
@@ -308,7 +308,7 @@ describe("fdtd-gpu run (mock device)", () => {
     const progress: Array<[number, number]> = [];
     const snapshots: Array<{ done: number; record: Float32Array }> = [];
     let clock = 0;
-    const record = await runFdtdWebGPU(gpuDevice, descriptor, makeUploadSource(), {
+    const { record } = await runFdtdWebGPU(gpuDevice, descriptor, makeUploadSource(), {
       chunkSteps: 32,
       snapshotIntervalMs: 250,
       // Each now() call advances 100 ms: snapshots at the first
@@ -412,5 +412,80 @@ describe("fdtd-gpu run (mock device)", () => {
     await expect(
       runFdtdWebGPU(gpuDevice, descriptor, () => new Float32Array(1)),
     ).rejects.toThrow(/upload for ca_x must be a Float32Array of/);
+  });
+});
+
+describe("fdtd-gpu NTFF (slice 6)", () => {
+  it("parses an NTFF descriptor and rejects inconsistent buffers", () => {
+    const descriptor = makeDescriptor({ ntffSamples: 40 });
+    const parsed = parseFdtdGpuDescriptor(JSON.parse(JSON.stringify(descriptor)));
+    expect(parsed.ntff).toEqual({
+      samples: 40,
+      frequency_hz: 2.4e9,
+      omega_dt: 0.015,
+    });
+    const bad = makeDescriptor({ ntffSamples: 40 });
+    bad.buffers = bad.buffers.filter((b) => b.name !== "ntff_acc");
+    expect(() => parseFdtdGpuDescriptor(JSON.parse(JSON.stringify(bad)))).toThrow(
+      /ntff_acc/,
+    );
+  });
+
+  it("dispatch plan appends ntff_accumulate only when requested", () => {
+    const plain = planFdtdGpuDispatch(makeDescriptor());
+    expect(plain).toHaveLength(24);
+    expect(plain.some((d) => d.entry === "ntff_accumulate")).toBe(false);
+    const withNtff = planFdtdGpuDispatch(makeDescriptor({ ntffSamples: 600 }));
+    expect(withNtff).toHaveLength(25);
+    expect(withNtff[24]).toEqual({ entry: "ntff_accumulate", workgroups: [3, 1, 1] });
+    // After source_step, so state[0] is the completed step count.
+    expect(withNtff[23]?.entry).toBe("source_step");
+  });
+
+  it("runs NTFF accumulation and reads back the accumulators", async () => {
+    const totalSteps = 10;
+    const samples = 40;
+    const descriptor = makeDescriptor({ totalSteps, ntffSamples: samples });
+    const recordData = Float32Array.from({ length: 4 * totalSteps }, (_, i) => i);
+    const ntffData = Float32Array.from({ length: samples * 8 }, (_, i) => i * 0.25);
+    const { gpu, device } = makeFakeGpu({ recordData, ntffData });
+    const gpuDevice = await acquireFdtdGpuDevice(gpu, descriptor);
+    const uploaded: string[] = [];
+    const result = await runFdtdWebGPU(gpuDevice, descriptor, (entry) => {
+      uploaded.push(entry.name);
+      return makeUploadSource()(entry);
+    });
+    expect(result.record).toEqual(recordData);
+    expect(result.ntffAcc).toEqual(ntffData);
+    expect(device.dispatches).toHaveLength(totalSteps * 25);
+    expect(
+      device.dispatches.filter((d) => d.entryPoint === "ntff_accumulate"),
+    ).toHaveLength(totalSteps);
+    // The u32 gather table was uploaded; the accumulator was not
+    // (zero-initial), and the ntff_p uniform carries samples+omega_dt.
+    expect(uploaded).toContain("ntff_table");
+    expect(uploaded).not.toContain("ntff_acc");
+    const uniform = device.writes.find((w) => w.bufferLabel.includes("ntff_p"));
+    expect(uniform).toBeDefined();
+    const words = new DataView(
+      (uniform?.data as Uint8Array).buffer,
+      (uniform?.data as Uint8Array).byteOffset,
+      16,
+    );
+    expect(words.getUint32(0, true)).toBe(samples);
+    expect(words.getFloat32(4, true)).toBeCloseTo(0.015, 6);
+    expect(
+      device.copies.some((c) => c.destLabel.includes("ntff") && c.size === samples * 32),
+    ).toBe(true);
+  });
+
+  it("without NTFF there is no accumulator readback", async () => {
+    const descriptor = makeDescriptor({ totalSteps: 4 });
+    const recordData = new Float32Array(16).fill(1);
+    const { gpu, device } = makeFakeGpu({ recordData });
+    const gpuDevice = await acquireFdtdGpuDevice(gpu, descriptor);
+    const result = await runFdtdWebGPU(gpuDevice, descriptor, makeUploadSource());
+    expect(result.ntffAcc).toBeUndefined();
+    expect(device.dispatches).toHaveLength(4 * 24);
   });
 });

@@ -18,9 +18,11 @@ import {
   FDTDRunError,
   SNYDER_FDTD_CELLS,
   SNYDER_FDTD_PRESET,
+  fdtdFarFieldToNecPattern,
   type FDTDEngineChoice,
   type FDTDSimulationResult,
 } from "../../engine/fdtd";
+import { PatternColorScale } from "../ui/ColorScale";
 import {
   estimateFdtdSeconds,
   fdtdEngineLabel,
@@ -79,6 +81,7 @@ export function ResultSummary({
           </div>
         ))}
       </dl>
+      <FarFieldSummary result={result} />
       <details>
         <summary className="text-sm text-text-secondary cursor-pointer">
           Zin / S11 table ({result.points.length} points)
@@ -108,6 +111,64 @@ export function ResultSummary({
   );
 }
 
+/** NTFF far-field numbers (slice 6); pattern itself overlays the
+ * 3D view where one exists (parametric builder). */
+function FarFieldSummary({ result }: { result: FDTDSimulationResult }) {
+  const ff = result.far_field;
+  if (!ff) return null;
+  if (!ff.available) {
+    return (
+      <p className="text-sm text-text-secondary mb-3">
+        Far-field pattern unavailable: {ff.message ?? "no reason given"}
+      </p>
+    );
+  }
+  const pattern = fdtdFarFieldToNecPattern(ff);
+  const rows: [string, string][] = [
+    ["Max gain", fmt(ff.max_gain_dbi, 2, "dBi")],
+    ["Directivity (Dmax)", fmt(ff.max_directivity_dbi, 2, "dBi")],
+    [
+      "Radiation efficiency",
+      ff.radiation_efficiency == null
+        ? "—"
+        : `${(100 * ff.radiation_efficiency).toFixed(1)} %`,
+    ],
+    [
+      "Peak direction",
+      ff.max_gain_theta_deg == null || ff.max_gain_phi_deg == null
+        ? "—"
+        : `θ ${ff.max_gain_theta_deg.toFixed(0)}°, φ ${ff.max_gain_phi_deg.toFixed(0)}°`,
+    ],
+  ];
+  return (
+    <div className="mb-3">
+      <div className="flex flex-wrap items-center gap-3 mb-2">
+        <h4 className="text-sm font-medium text-text-primary">
+          Far field (NTFF) at {ff.frequency_mhz.toFixed(1)} MHz
+        </h4>
+        {pattern && <PatternColorScale pattern={pattern} />}
+      </div>
+      <dl className="text-sm grid grid-cols-2 md:grid-cols-4 gap-2">
+        {rows.map(([label, value]) => (
+          <div key={label}>
+            <dt className="text-text-secondary">{label}</dt>
+            <dd className="text-text-primary">{value}</dd>
+          </div>
+        ))}
+      </dl>
+      {ff.warning && (
+        <p className="text-xs text-swr-warning mt-1">{ff.warning}</p>
+      )}
+      <p className="text-xs text-text-secondary mt-1">
+        Gain is IEEE gain (accepted power). NTFF self-check: Huygens-box
+        flux / sphere-integrated radiated power ={" "}
+        {ff.flux_ratio == null ? "—" : ff.flux_ratio.toFixed(3)} (1.000 is
+        exact; the pattern is integrated from the box fields either way).
+      </p>
+    </div>
+  );
+}
+
 export function ProvisionalSummary({
   result,
   stepsTotal,
@@ -133,6 +194,7 @@ export function ProvisionalSummary({
 export function FdtdPanel() {
   const [steps, setSteps] = useState(SNYDER_FDTD_PRESET.steps);
   const [engine, setEngine] = useState<FDTDEngineChoice>("auto");
+  const [farField, setFarField] = useState(true);
   const webgpuAvailable = typeof navigator !== "undefined" && "gpu" in navigator;
   const [run, setRun] = useState<FdtdPanelRun>({ status: "idle" });
   const cancelRequestedRef = useRef(false);
@@ -151,6 +213,7 @@ export function FdtdPanel() {
           steps,
           engine: overrides?.engine ?? engine,
           ...(overrides?.allowLongCpuRun ? { allow_long_cpu_run: true } : {}),
+          ...(farField ? { far_field: {} } : {}),
         },
         (progress) => {
           setRun((prev) => applyFdtdProgress(prev, progress));
@@ -170,7 +233,7 @@ export function FdtdPanel() {
         }),
       );
     }
-  }, [steps, engine]);
+  }, [steps, engine, farField]);
 
   const cancel = useCallback(() => {
     cancelRequestedRef.current = true;
@@ -241,6 +304,15 @@ export function FdtdPanel() {
             <option value="webgpu">WebGPU only</option>
             <option value="wasm">CPU WASM only</option>
           </select>
+        </label>
+        <label className="text-sm text-text-secondary flex items-center gap-2">
+          <input
+            type="checkbox"
+            checked={farField}
+            onChange={(event) => setFarField(event.target.checked)}
+            disabled={running}
+          />
+          Far-field pattern
         </label>
         <button
           type="button"

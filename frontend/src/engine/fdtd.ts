@@ -9,7 +9,7 @@
  * Field names therefore stay snake_case, matching the FEM types.
  */
 
-import type { FrequencyResult } from "../api/nec";
+import type { FrequencyResult, PatternData } from "../api/nec";
 import type { ModelIR } from "../dsl/model-ir";
 
 /** Probe-fed rectangular patch geometry, all lengths in millimetres. */
@@ -87,6 +87,13 @@ export interface FDTDSimulationRequest {
    * the Rust module.
    */
   allow_long_cpu_run?: boolean;
+  /**
+   * Far-field (NTFF) pattern request; omitted = no pattern. The
+   * pattern is evaluated at one frequency (default: band centre)
+   * on a 5° grid and appears only on the final result, never on
+   * provisional snapshots.
+   */
+  far_field?: { frequency_mhz?: number };
 }
 
 export interface FDTDFrequencyPoint {
@@ -128,6 +135,43 @@ export interface FDTDSimulationResult {
   fallback_notice?: string;
   /** Steps originally requested, when the CPU budget capped them. */
   requested_steps?: number;
+  /**
+   * NTFF far-field pattern, present only when requested and the
+   * run completed. `available: false` carries the reason (box
+   * would cut material, short record, …) — never a silent
+   * approximation.
+   */
+  far_field?: FDTDFarField;
+}
+
+/** NTFF far-field result at one frequency (slice 6). */
+export interface FDTDFarField {
+  available: boolean;
+  message?: string;
+  /** Self-check warning (flux ratio / efficiency off); absolute
+   * gain unreliable, pattern shape still shown. */
+  warning?: string;
+  frequency_mhz: number;
+  /** Polar angles, degrees, 0..180 step 5. */
+  theta_deg: number[];
+  /** Azimuth angles, degrees, 0..<360 step 5. */
+  phi_deg: number[];
+  /** IEEE gain dBi on the [theta][phi] grid (empty when unavailable). */
+  gain_dbi: number[][];
+  /** Directivity dBi on the [theta][phi] grid. */
+  directivity_dbi: number[][];
+  max_gain_dbi: number | null;
+  max_gain_theta_deg: number | null;
+  max_gain_phi_deg: number | null;
+  max_directivity_dbi: number | null;
+  radiated_power_w: number | null;
+  accepted_power_w: number | null;
+  radiation_efficiency: number | null;
+  /** Huygens-box Poynting flux and its ratio to sphere-integrated
+   * radiated power — the NTFF self-check (≈1 when sound). */
+  box_flux_w: number | null;
+  flux_ratio: number | null;
+  ntff_samples: number;
 }
 
 /** Error shape the Rust module returns instead of a result. */
@@ -248,6 +292,15 @@ export function validateFDTDRequest(request: FDTDSimulationRequest): void {
   ) {
     throw new Error("FDTD allow_long_cpu_run must be a boolean");
   }
+  const ffFreq = request.far_field?.frequency_mhz;
+  if (
+    ffFreq !== undefined &&
+    (!Number.isFinite(ffFreq) || ffFreq < f_start_mhz || ffFreq > f_stop_mhz)
+  ) {
+    throw new Error(
+      "FDTD far_field.frequency_mhz must lie in the sweep band",
+    );
+  }
   if (request.patch) {
     const patch = request.patch;
     const positive: Array<[string, number]> = [
@@ -317,4 +370,36 @@ export function fdtdResultToFrequencyResults(
       },
     ];
   });
+}
+
+/**
+ * Convert an FDTD far-field pattern to the NEC PatternData shape
+ * RadiationPattern3D consumes (same adapter contract as
+ * femGainPatternToNecPattern: uniform 5° grids, theta from +Z).
+ * Returns null when unavailable or the grid is degenerate.
+ */
+export function fdtdFarFieldToNecPattern(
+  farField: FDTDFarField | undefined,
+): PatternData | null {
+  if (!farField?.available) return null;
+  const thetaDeg = farField.theta_deg;
+  const phiDeg = farField.phi_deg;
+  const gainDbi = farField.gain_dbi;
+  if (thetaDeg.length < 2 || phiDeg.length < 2) return null;
+  if (gainDbi.length !== thetaDeg.length) return null;
+  for (const row of gainDbi) {
+    if (!row || row.length !== phiDeg.length) return null;
+  }
+  const thetaStep = (thetaDeg[1] ?? 0) - (thetaDeg[0] ?? 0);
+  const phiStep = (phiDeg[1] ?? 0) - (phiDeg[0] ?? 0);
+  if (!(thetaStep > 0) || !(phiStep > 0)) return null;
+  return {
+    theta_start: thetaDeg[0] ?? 0,
+    theta_step: thetaStep,
+    theta_count: thetaDeg.length,
+    phi_start: phiDeg[0] ?? 0,
+    phi_step: phiStep,
+    phi_count: phiDeg.length,
+    gain_dbi: gainDbi.map((row) => [...row]),
+  };
 }

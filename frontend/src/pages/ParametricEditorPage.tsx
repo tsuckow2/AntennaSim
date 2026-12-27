@@ -19,6 +19,7 @@ import { FDTDResultsPanel } from "../components/dsl/FDTDResultsPanel";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import { useDslStore } from "../stores/dslStore";
 import { femGainPatternToNecPattern } from "../engine/fem";
+import { fdtdFarFieldToNecPattern } from "../engine/fdtd";
 import type { ScriptDiagnostic } from "../dsl/executor";
 import type { IRDiagnostic } from "../dsl/model-ir";
 
@@ -37,14 +38,24 @@ export function ParametricEditorPage() {
   const result = useDslStore((s) => s.result);
   const status = useDslStore((s) => s.status);
   const femResult = useDslStore((s) => s.femResult);
+  const fdtdResult = useDslStore((s) => s.fdtdResult);
+  const lastPatternEngine = useDslStore((s) => s.lastPatternEngine);
 
-  // First available far-field pattern, for the 3D overlay.
+  // Far-field pattern for the 3D overlay: whichever solver completed
+  // most recently (FEM Stratton–Chu or FDTD NTFF, slice 6), falling
+  // back to the other when the latest has none.
   const overlayPattern = useMemo(() => {
-    const patterns = femResult?.gain_data?.patterns;
-    if (!patterns || patterns.length === 0) return null;
-    const first = patterns.find((p) => p.point_status === "ok") ?? patterns[0];
-    return first ? femGainPatternToNecPattern(first) : null;
-  }, [femResult]);
+    const femPattern = () => {
+      const patterns = femResult?.gain_data?.patterns;
+      if (!patterns || patterns.length === 0) return null;
+      const first = patterns.find((p) => p.point_status === "ok") ?? patterns[0];
+      return first ? femGainPatternToNecPattern(first) : null;
+    };
+    const fdtdPattern = () => fdtdFarFieldToNecPattern(fdtdResult?.far_field);
+    return lastPatternEngine === "fdtd"
+      ? (fdtdPattern() ?? femPattern())
+      : (femPattern() ?? fdtdPattern());
+  }, [femResult, fdtdResult, lastPatternEngine]);
 
   // Mobile tab state (local to this page)
   const [mobileTab, setMobileTab] = useReducer(

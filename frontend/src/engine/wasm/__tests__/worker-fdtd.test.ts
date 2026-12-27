@@ -19,6 +19,7 @@ interface FakeExportCalls {
   describeCalls: number;
   resultCalls: number;
   importCalls: Array<{ nSteps: number; stride: number; record: Float32Array }>;
+  ntffImportCalls: Array<{ len: number; nSteps: number; acc: Float32Array }>;
 }
 
 function makeFakeExports(options: {
@@ -51,6 +52,7 @@ function makeFakeExports(options: {
     describeCalls: 0,
     resultCalls: 0,
     importCalls: [],
+    ntffImportCalls: [],
   };
   let done = 0;
   let total = 0;
@@ -93,6 +95,11 @@ function makeFakeExports(options: {
       calls.importCalls.push({ nSteps, stride, record });
       importedProbe = true;
       importedSteps = nSteps;
+      return 0;
+    },
+    fdtd_session_import_ntff: (_handle, ptr, len, nSteps) => {
+      const acc = new Float32Array(memory.buffer, ptr, len).slice();
+      calls.ntffImportCalls.push({ len, nSteps, acc });
       return 0;
     },
     fdtd_session_result: (_handle, outPtr, outLenPtr) => {
@@ -434,6 +441,37 @@ describe("worker-fdtd engine selection (fake module + fake GPU)", () => {
     expect(progress).toEqual([0, 64, 128, 130]);
     expect(result.engine).toBe("fdtd-webgpu");
     expect(result.steps).toBe(130);
+  });
+
+  it("imports GPU NTFF accumulators once, after the full record", async () => {
+    const { runFDTDWebGPUSession } = await import("../worker-fdtd");
+    const samples = 40;
+    const descriptor = makeDescriptor({
+      nx: 16,
+      ny: 16,
+      nz: 8,
+      totalSteps,
+      ntffSamples: samples,
+    });
+    const { exports, calls } = makeFakeExports({
+      gpuDescriptorJson: JSON.stringify(descriptor),
+    });
+    const ntffData = Float32Array.from({ length: samples * 8 }, (_, i) => i * 0.5);
+    const { gpu, device } = makeFakeGpu({ recordData, ntffData });
+    const result = await runFDTDWebGPUSession(
+      exports,
+      { ...SNYDER_FDTD_PRESET, steps: totalSteps, engine: "webgpu", far_field: {} },
+      () => undefined,
+      gpu,
+    );
+    expect(result.engine).toBe("fdtd-webgpu");
+    expect(calls.importCalls).toEqual([
+      { nSteps: totalSteps, stride: 4, record: recordData },
+    ]);
+    expect(calls.ntffImportCalls).toEqual([
+      { len: samples * 8, nSteps: totalSteps, acc: ntffData },
+    ]);
+    expect(device.dispatches).toHaveLength(totalSteps * 25);
   });
 
   it("auto without WebGPU steps on the CPU, labelled fdtd-wasm", async () => {

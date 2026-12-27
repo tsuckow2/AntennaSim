@@ -62,6 +62,8 @@ export interface FdtdRunOptions {
   port_id?: string;
   /** Explicit override of the CPU budget cap (slice 4). */
   allow_long_cpu_run?: boolean;
+  /** Request the NTFF far-field pattern at band centre (slice 6). */
+  far_field?: boolean;
 }
 
 interface DslState {
@@ -104,6 +106,9 @@ interface DslState {
   fdtdRetryOnCpu: boolean;
   /** Options of the last run, for retry-on-CPU / uncapped re-run. */
   fdtdLastOptions: FdtdRunOptions | null;
+  /** Which solver produced the newest far-field pattern, for the
+   * 3D overlay precedence (latest completed run wins). */
+  lastPatternEngine: "fem" | "fdtd" | null;
 
   /** Replace the entire script source and reset execution state */
   setScript: (script: string) => void;
@@ -142,6 +147,7 @@ export const useDslStore = create<DslState>((set, get) => ({
   fdtdErrorStage: null,
   fdtdRetryOnCpu: false,
   fdtdLastOptions: null,
+  lastPatternEngine: null,
 
   setScript: (script) => {
     // A script edit invalidates any FDTD run of the old model. Unlike
@@ -258,7 +264,15 @@ export const useDslStore = create<DslState>((set, get) => ({
         },
       );
       if (get().femRequestToken !== token) return;
-      set({ femStatus: "success", femResult: result, femError: null, femProgress: null });
+      set({
+        femStatus: "success",
+        femResult: result,
+        femError: null,
+        femProgress: null,
+        ...(result.gain_data?.patterns?.length
+          ? { lastPatternEngine: "fem" as const }
+          : {}),
+      });
     } catch (error) {
       if (get().femRequestToken !== token) return;
       if (error instanceof FEMRunAbortedError) {
@@ -303,6 +317,7 @@ export const useDslStore = create<DslState>((set, get) => ({
         : {}),
       ...(options.port_id ? { port_id: options.port_id } : {}),
       ...(options.allow_long_cpu_run ? { allow_long_cpu_run: true } : {}),
+      ...(options.far_field ? { far_field: {} } : {}),
     };
     try {
       validateFDTDRequest(request);
@@ -350,6 +365,9 @@ export const useDslStore = create<DslState>((set, get) => ({
         fdtdProvisional: null,
         fdtdNotice: result.fallback_notice ?? null,
         fdtdRetryOnCpu: false,
+        ...(result.far_field?.available
+          ? { lastPatternEngine: "fdtd" as const }
+          : {}),
       });
     } catch (error) {
       if (get().fdtdRequestToken !== token) return;

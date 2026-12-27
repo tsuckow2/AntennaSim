@@ -17,6 +17,7 @@ import {
   FDTDRunAbortedError,
   FDTDRunError,
   SNYDER_FDTD_CELLS,
+  SNYDER_FDTD_CELLS_FAR_FIELD,
   SNYDER_FDTD_PRESET,
   fdtdFarFieldToNecPattern,
   type FDTDEngineChoice,
@@ -33,6 +34,7 @@ import {
   applyFdtdProgress,
   cancelFdtdRun,
   failFdtdRun,
+  finalResultWarning,
   provisionalGuidance,
   type FdtdPanelRun,
 } from "./fdtd-panel-state";
@@ -55,17 +57,24 @@ export function ResultSummary({
   result,
   heading,
   detail,
+  final = false,
 }: {
   result: FDTDSimulationResult;
   heading: string;
   detail: string;
+  /** Final (completed) result: show the short-record warning when
+   * the ringdown had not settled. Provisional snapshots carry
+   * their own guidance in `detail` instead. */
+  final?: boolean;
 }) {
+  const warning = final ? finalResultWarning(result) : null;
   return (
     <div className="mt-4">
       <div className="flex flex-wrap items-center gap-3 mb-2">
         <h3 className="text-sm font-medium text-text-primary">{heading}</h3>
         <span className="text-xs text-text-secondary">{detail}</span>
       </div>
+      {warning && <p className="text-xs text-swr-warning mb-3">{warning}</p>}
       <dl className="text-sm grid grid-cols-2 md:grid-cols-4 gap-2 mb-3">
         {(
           [
@@ -249,7 +258,11 @@ export function FdtdPanel() {
         ? fdtdEngineLabel(run.provisional.engine)
         : "fdtd";
   const onCpu = engine === "wasm" || (engine === "auto" && !webgpuAvailable);
-  const cpuPlan = planFdtdCpuRun({ cells: SNYDER_FDTD_CELLS, requestedSteps: steps });
+  // Far-field widens the grid for the NTFF box; estimates and the
+  // CPU budget preview must use the widened count (the worker caps
+  // against the actual grid either way).
+  const estimateCells = farField ? SNYDER_FDTD_CELLS_FAR_FIELD : SNYDER_FDTD_CELLS;
+  const cpuPlan = planFdtdCpuRun({ cells: estimateCells, requestedSteps: steps });
   const estimateText = onCpu
     ? cpuPlan.capped
       ? `Estimated CPU time for ${steps.toLocaleString()} steps is ~${formatFdtdDuration(cpuPlan.requestedEstimatedSeconds)}, ` +
@@ -257,8 +270,9 @@ export function FdtdPanel() {
         `(~${formatFdtdDuration(cpuPlan.estimatedSeconds)}); short-record S11/bandwidth are approximate. ` +
         "After a capped run you can re-run uncapped explicitly."
       : `Estimated CPU time: ~${formatFdtdDuration(cpuPlan.estimatedSeconds)} for ${steps.toLocaleString()} steps.`
-    : `Estimated WebGPU time: ~${formatFdtdDuration(estimateFdtdSeconds(SNYDER_FDTD_CELLS, steps, "fdtd-webgpu"))} ` +
-      `for ${steps.toLocaleString()} steps on a desktop-class GPU (hardware varies).`;
+    : `Estimated WebGPU time: ~${formatFdtdDuration(estimateFdtdSeconds(estimateCells, steps, "fdtd-webgpu", farField))} ` +
+      `for ${steps.toLocaleString()} steps on a desktop-class GPU (hardware varies` +
+      `${farField ? "; includes far-field accumulation on the widened grid" : ""}).`;
 
   return (
     <section className="rounded-lg border border-border bg-surface p-4 mb-6">
@@ -391,6 +405,7 @@ export function FdtdPanel() {
       {run.status === "done" && (
         <ResultSummary
           result={run.result}
+          final
           heading="Measured (this run)"
           detail={
             `${fdtdEngineLabel(run.result.engine)} (${run.result.engine}) · ${(run.elapsedMs / 1000).toFixed(1)} s · ` +

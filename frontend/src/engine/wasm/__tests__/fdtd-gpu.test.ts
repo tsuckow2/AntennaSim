@@ -120,6 +120,35 @@ describe("fdtd-gpu entry/layout planning", () => {
     expect(cpml?.groups.find((g) => g.group === 2)?.names).toEqual(["face", "coeff", "psi"]);
   });
 
+  it("ntff_accumulate binds fields/state read-only, accumulator read-write", () => {
+    // Per-module access: the NTFF kernel only reads the fields, so
+    // its layout must say read-only-storage or Dawn barriers every
+    // field buffer around the dispatch each step (~9x slower/step
+    // measured 2026-12-27). The update modules still bind storage.
+    const entries = planFdtdGpuEntries();
+    const ntff = entries.find((e) => e.entry === "ntff_accumulate");
+    const types = new Map<string, string>();
+    for (const group of ntff?.groups ?? []) {
+      group.names.forEach((name, i) => {
+        types.set(name, group.entries[i]?.buffer.type as string);
+      });
+    }
+    for (const name of ["ex", "ey", "ez", "hx", "hy", "hz", "state", "ntff_table"]) {
+      expect(types.get(name), name).toBe("read-only-storage");
+    }
+    expect(types.get("ntff_acc")).toBe("storage");
+    expect(types.get("ntff_p")).toBe("uniform");
+    const updateHx = entries.find((e) => e.entry === "update_hx");
+    const hxTypes = new Map<string, string>();
+    for (const group of updateHx?.groups ?? []) {
+      group.names.forEach((name, i) => {
+        hxTypes.set(name, group.entries[i]?.buffer.type as string);
+      });
+    }
+    expect(hxTypes.get("hx")).toBe("storage");
+    expect(hxTypes.get("ey")).toBe("storage");
+  });
+
   it("decl groups match the binding classes", () => {
     expect(FDTD_SHADER_DECL.p?.group).toBe(0);
     expect(FDTD_SHADER_DECL.ex?.group).toBe(0);

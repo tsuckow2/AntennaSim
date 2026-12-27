@@ -5,6 +5,7 @@ import {
   applyFdtdProgress,
   cancelFdtdRun,
   failFdtdRun,
+  finalResultWarning,
   provisionalGuidance,
   type FdtdPanelRun,
 } from "../fdtd-panel-state";
@@ -118,5 +119,49 @@ describe("fdtd panel state (live provisional snapshots)", () => {
     expect(provisionalGuidance(result(100, 0.2))).toContain("still settling");
     expect(provisionalGuidance(result(100, 0.005))).toContain("approaching settled");
     expect(provisionalGuidance(result(100, 0.0001))).toContain("still provisional");
+  });
+
+  it("final warning: settled record is clean, short record is flagged", () => {
+    expect(finalResultWarning(result(170000, 0.002))).toBeNull();
+    const short = finalResultWarning(result(30000, 0.209));
+    expect(short).toContain("Short record");
+    expect(short).toContain("2.09e-1");
+    expect(short).not.toContain("Far-field gain");
+    // No resonance alone also warns, even with a decayed tail.
+    const noRes = { ...result(170000, 0.002), resonant_frequency_mhz: null };
+    expect(finalResultWarning(noRes)).toContain("no resonance found");
+  });
+
+  it("final warning caveats far-field gain/efficiency on short records", () => {
+    const withFf: FDTDSimulationResult = {
+      ...result(30000, 0.209),
+      resonant_frequency_mhz: null,
+      far_field: {
+        available: true,
+        frequency_mhz: 2400,
+        theta_deg: [],
+        phi_deg: [],
+        gain_dbi: [],
+        directivity_dbi: [],
+        max_gain_dbi: -1.85,
+        max_gain_theta_deg: 5,
+        max_gain_phi_deg: 180,
+        max_directivity_dbi: 7.12,
+        radiated_power_w: null,
+        accepted_power_w: null,
+        radiation_efficiency: 0.127,
+        box_flux_w: null,
+        flux_ratio: 0.987,
+        ntff_samples: 210408,
+      },
+    };
+    const warning = finalResultWarning(withFf);
+    expect(warning).toContain("gain and efficiency");
+    expect(warning).toContain("artifacts");
+    expect(warning).toContain("Dmax");
+    // Settled record with far-field: no warning.
+    expect(
+      finalResultWarning({ ...withFf, tail_ratio: 0.002, resonant_frequency_mhz: 2400 }),
+    ).toBeNull();
   });
 });

@@ -207,11 +207,23 @@ export const SNYDER_FDTD_PRESET: FDTDSimulationRequest = {
   f_start_mhz: 2250,
   f_stop_mhz: 2550,
   n_freq: 61,
-  steps: 30000,
+  // 170k steps: the record length at which the ringdown has
+  // decayed (tail ~2e-3) and f0/Rin/S11/BW are settled — measured
+  // in Chrome 2026-12-20 (f0 2400.1 MHz, S11min −22.1 dB). The
+  // old 30k default ended at tail ~0.21 with no resonance found.
+  steps: 170000,
 };
 
 /** Snyder preset grid size, for pre-run duration estimates. */
 export const SNYDER_FDTD_CELLS = 6_328_080;
+
+/**
+ * Snyder preset grid size with far-field requested: the NTFF box
+ * needs material clear of the CPML, so the xy margin widens and
+ * the grid grows ~20%. Estimates and the CPU budget preview must
+ * use this count when far-field is on.
+ */
+export const SNYDER_FDTD_CELLS_FAR_FIELD = 7_616_224;
 
 /** Stage at which an FDTD run failed (worker staged errors). */
 export type FDTDRunStage = "validating" | "loading-native" | "solving";

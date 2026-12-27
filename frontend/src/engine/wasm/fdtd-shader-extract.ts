@@ -55,8 +55,21 @@ export interface FDTDShaderDecl {
 export interface FDTDShaderExtraction {
   /** Module key -> WGSL source, group-renumbered, PEC-strided. */
   shaders: Record<FDTDShaderModuleKey, string>;
-  /** Declared variable name -> binding/kind/access. */
+  /**
+   * Declared variable name -> binding/kind/access, merged across
+   * modules: binding/group/kind must agree everywhere, and `rw`
+   * is the OR over modules (a buffer some module writes needs
+   * read-write usage even if another module only reads it). For
+   * buffer planning; bind-group layout access comes from
+   * `moduleDecl`, because access is a per-module property — the
+   * NTFF module reads the field buffers the update modules write,
+   * and declaring them read_write there forced a full barrier
+   * around its dispatch every step.
+   */
   decl: Record<string, FDTDShaderDecl>;
+  /** Module key -> declared variable name -> binding/kind/access
+   * as that module declares it. Layouts derive from this. */
+  moduleDecl: Record<FDTDShaderModuleKey, Record<string, FDTDShaderDecl>>;
   /** Module key -> entry point -> sorted declared-variable names it uses. */
   usage: Record<FDTDShaderModuleKey, Record<string, string[]>>;
   /**
@@ -146,8 +159,9 @@ function parseDecls(src: string): Record<string, FDTDShaderDecl> {
         prev.kind !== entry.kind ||
         prev.rw !== entry.rw)
     ) {
-      // Layouts derive from this one table, so a variable must be
-      // declared identically in every module that binds it.
+      // Within one module a variable must be declared identically
+      // every time. Across modules only the access mode may differ
+      // (see moduleDecl) — that check lives in the merge below.
       throw new Error(
         `gpu.rs WGSL variable ${m[4]} redeclared inconsistently ` +
           `(${JSON.stringify(prev)} vs ${JSON.stringify(entry)})`,
@@ -236,18 +250,43 @@ function pecStride(wgsl: string): string {
 
 /** Extract and transform all WGSL from gpu.rs source text. */
 export function extractFDTDShaders(gpuRsSource: string): FDTDShaderExtraction {
-  const decl = parseDecls(gpuRsSource);
   const shaders = {} as Record<FDTDShaderModuleKey, string>;
   const usage = {} as Record<FDTDShaderModuleKey, Record<string, string[]>>;
+  const moduleDecl = {} as Record<
+    FDTDShaderModuleKey,
+    Record<string, FDTDShaderDecl>
+  >;
+  const decl: Record<string, FDTDShaderDecl> = {};
   const rawParts: string[] = [];
   for (const [key, constName] of FDTD_SHADER_MODULES) {
     const raw = extractConst(gpuRsSource, constName);
     rawParts.push(`${constName}\n${raw}`);
     shaders[key] = renumberGroups(raw);
-    usage[key] = moduleUsage(raw, decl);
+    const own = parseDecls(raw);
+    moduleDecl[key] = own;
+    usage[key] = moduleUsage(raw, own);
+    // Merge into the global table: binding/group/kind must agree
+    // across modules; access merges by OR (buffer planning needs
+    // to know if ANY module writes the buffer). Per-module access
+    // for layouts stays in moduleDecl.
+    for (const [name, entry] of Object.entries(own)) {
+      const prev = decl[name];
+      if (
+        prev &&
+        (prev.binding !== entry.binding ||
+          prev.group !== entry.group ||
+          prev.kind !== entry.kind)
+      ) {
+        throw new Error(
+          `gpu.rs WGSL variable ${name} redeclared inconsistently across modules ` +
+            `(${JSON.stringify(prev)} vs ${JSON.stringify(entry)} in ${key})`,
+        );
+      }
+      decl[name] = prev ? { ...prev, rw: prev.rw || entry.rw } : entry;
+    }
   }
   shaders.misc = pecStride(shaders.misc);
-  return { shaders, decl, usage, rawSource: rawParts.join("\n") };
+  return { shaders, decl, moduleDecl, usage, rawSource: rawParts.join("\n") };
 }
 
 function sortedRecord<V>(record: Record<string, V>): Record<string, V> {
@@ -267,8 +306,10 @@ export function renderGeneratedShadersModule(
   sourceSha256: string,
 ): string {
   const decl = sortedRecord(extraction.decl);
+  const moduleDecl: Record<string, Record<string, FDTDShaderDecl>> = {};
   const usage: Record<string, Record<string, string[]>> = {};
   for (const [key] of FDTD_SHADER_MODULES) {
+    moduleDecl[key] = sortedRecord(extraction.moduleDecl[key]);
     usage[key] = sortedRecord(extraction.usage[key]);
   }
   const lines: string[] = [
@@ -292,8 +333,14 @@ export function renderGeneratedShadersModule(
   lines.push(
     "};",
     "",
-    "/** Declared WGSL variables: name -> binding/group/kind/access. */",
+    "/** Declared WGSL variables: name -> binding/group/kind/access,",
+    " * merged across modules (access = OR). Buffer planning only. */",
     `export const FDTD_SHADER_DECL: Record<string, FDTDShaderDecl> = ${JSON.stringify(decl)};`,
+    "",
+    "/** Per-module declarations: module -> name -> binding/group/kind/access",
+    " * as that module declares it. Bind-group layouts derive from this,",
+    " * so a module that only reads a buffer binds it read-only. */",
+    `export const FDTD_SHADER_MODULE_DECL: Record<FDTDShaderModuleKey, Record<string, FDTDShaderDecl>> = ${JSON.stringify(moduleDecl)};`,
     "",
     "/** Per-entry-point declared-variable usage, for minimal bind-group layouts. */",
     `export const FDTD_SHADER_USAGE: Record<FDTDShaderModuleKey, Record<string, string[]>> = ${JSON.stringify(usage)};`,

@@ -25,6 +25,7 @@
 import type { FDTDShaderModuleKey } from "./fdtd-shader-extract";
 import {
   FDTD_SHADER_DECL,
+  FDTD_SHADER_MODULE_DECL,
   FDTD_SHADER_USAGE,
   FDTD_SHADERS,
 } from "./fdtd-shaders.generated";
@@ -506,15 +507,23 @@ function moduleOfEntry(entry: string): FDTDShaderModuleKey {
   throw new Error(`FDTD WGSL entry point ${entry} not found in the generated usage table`);
 }
 
-/** Minimal per-entry bind-group layouts from the generated usage/decl. */
+/**
+ * Minimal per-entry bind-group layouts from the generated
+ * usage/module-decl. Access comes from the entry's own module
+ * declaration, not the merged global table: ntff_accumulate only
+ * reads the field buffers, and binding them read-only-storage is
+ * what keeps Dawn from barriering every field buffer around its
+ * dispatch each step.
+ */
 export function planFdtdGpuEntries(): FDTDGpuEntryPlan[] {
   return FDTD_GPU_DISPATCHED_ENTRIES.map((entry) => {
     const module = moduleOfEntry(entry);
     const names = FDTD_SHADER_USAGE[module][entry];
     if (!names) throw new Error(`FDTD WGSL entry point ${entry} has no usage row`);
+    const moduleDecl = FDTD_SHADER_MODULE_DECL[module];
     const byGroup = new Map<number, string[]>();
     for (const name of names) {
-      const decl = FDTD_SHADER_DECL[name];
+      const decl = moduleDecl[name];
       if (!decl) throw new Error(`FDTD WGSL variable ${name} has no declaration`);
       const groupNames = byGroup.get(decl.group) ?? [];
       groupNames.push(name);
@@ -524,13 +533,13 @@ export function planFdtdGpuEntries(): FDTDGpuEntryPlan[] {
       .sort(([a], [b]) => a - b)
       .map(([group, groupNames]): FDTDGpuEntryGroupPlan => {
         const sorted = [...groupNames].sort(
-          (a, b) => (FDTD_SHADER_DECL[a]?.binding ?? 0) - (FDTD_SHADER_DECL[b]?.binding ?? 0),
+          (a, b) => (moduleDecl[a]?.binding ?? 0) - (moduleDecl[b]?.binding ?? 0),
         );
         return {
           group,
           names: sorted,
           entries: sorted.map((name) => {
-            const decl = FDTD_SHADER_DECL[name] as { binding: number; kind: string; rw: boolean };
+            const decl = moduleDecl[name] as { binding: number; kind: string; rw: boolean };
             return {
               binding: decl.binding,
               visibility: FDTD_GPU_SHADER_STAGE_COMPUTE,

@@ -139,7 +139,7 @@ export function FDTDResultsPanel() {
           cancelled={fdtdStatus === "cancelled"}
         />
       ) : (
-        <ResultSummary result={display} heading="Measured (this run)" detail="" />
+        <ResultSummary result={display} final heading="Measured (this run)" detail="" />
       )}
       {data.length > 0 && (
         <div className="grid grid-cols-1 xl:grid-cols-2 gap-3 mt-3">

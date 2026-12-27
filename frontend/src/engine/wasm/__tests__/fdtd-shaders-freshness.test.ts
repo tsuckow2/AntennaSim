@@ -25,6 +25,7 @@ import {
 } from "../fdtd-shader-extract";
 import {
   FDTD_SHADER_DECL,
+  FDTD_SHADER_MODULE_DECL,
   FDTD_SHADER_USAGE,
   FDTD_SHADERS,
   FDTD_SHADERS_SOURCE_SHA256,
@@ -53,6 +54,7 @@ describe("fdtd-shaders.generated.ts freshness vs gpu.rs", () => {
 
   it("decl and usage tables match a fresh extraction", () => {
     expect(FDTD_SHADER_DECL).toEqual(extraction.decl);
+    expect(FDTD_SHADER_MODULE_DECL).toEqual(extraction.moduleDecl);
     expect(FDTD_SHADER_USAGE).toEqual(extraction.usage);
   });
 

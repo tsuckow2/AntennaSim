@@ -31,6 +31,7 @@ import {
   type FDTDSimulationResult,
 } from "../engine/fdtd";
 import type { ModelIR } from "../dsl/model-ir";
+import type { ExampleScript } from "../data/exampleScripts";
 import PATCH_SRC from "../dsl/examples/patch_908_directional.js?raw";
 
 export type DslRunStatus = "idle" | "running" | "success" | "error";
@@ -65,6 +66,49 @@ export interface FdtdRunOptions {
   /** Request the NTFF far-field pattern at band centre (slice 6). */
   far_field?: boolean;
 }
+
+/** FEM sweep controls. Start/stop MHz are the shared model band:
+ * FDTD shares them (the band belongs to the model, not the solver). */
+export interface FemSweepControls {
+  start: number;
+  stop: number;
+  steps: number;
+  mesh: number;
+  z0: number;
+  portId: string;
+}
+
+/** FDTD-specific controls (band comes from FemSweepControls). */
+export interface FdtdControls {
+  points: number;
+  steps: number;
+  engine: FDTDEngineChoice;
+  /** Cell size mm; 0 = auto-derive in the solver. */
+  cellMm: number;
+  portId: string;
+  farField: boolean;
+}
+
+export const DEFAULT_FEM_SWEEP: FemSweepControls = {
+  start: 880,
+  stop: 936,
+  steps: 1,
+  mesh: 0.015,
+  z0: 50,
+  portId: "",
+};
+
+// 100k steps: a 30k record is far too short for a patch ringdown
+// (tail ~0.21, S11min badly understated — measured 2026-12-20);
+// provisional snapshots show progress long before it finishes.
+export const DEFAULT_FDTD_CONTROLS: FdtdControls = {
+  points: 61,
+  steps: 100000,
+  engine: "auto",
+  cellMm: 0,
+  portId: "",
+  farField: true,
+};
 
 interface DslState {
   /** Current script source */
@@ -109,9 +153,24 @@ interface DslState {
   /** Which solver produced the newest far-field pattern, for the
    * 3D overlay precedence (latest completed run wins). */
   lastPatternEngine: "fem" | "fdtd" | null;
+  /** Sweep/FDTD controls live in the store, not the panel: the page
+   * mounts two ScriptEditorPanel instances (desktop + mobile sheet),
+   * and component-local state let them diverge — selecting an
+   * example applied its band in one instance while the other (or a
+   * remount) still showed the 880/936 default with the new script
+   * loaded (found 2026-12-27). */
+  femSweep: FemSweepControls;
+  fdtdControls: FdtdControls;
 
   /** Replace the entire script source and reset execution state */
   setScript: (script: string) => void;
+  /** Load an example: replace source, apply its band, clear ports.
+   * Caller re-runs the script. Manual band edits afterwards persist
+   * until another example is loaded; editing the script to custom
+   * does not reset the band. */
+  loadExample: (example: ExampleScript) => void;
+  setFemSweep: (patch: Partial<FemSweepControls>) => void;
+  setFdtdControls: (patch: Partial<FdtdControls>) => void;
   /** Update a single param value (does not trigger a re-run) */
   setParamValue: (key: string, value: unknown) => void;
   /** Replace all param values at once */
@@ -148,6 +207,8 @@ export const useDslStore = create<DslState>((set, get) => ({
   fdtdRetryOnCpu: false,
   fdtdLastOptions: null,
   lastPatternEngine: null,
+  femSweep: { ...DEFAULT_FEM_SWEEP },
+  fdtdControls: { ...DEFAULT_FDTD_CONTROLS },
 
   setScript: (script) => {
     // A script edit invalidates any FDTD run of the old model. Unlike
@@ -178,6 +239,25 @@ export const useDslStore = create<DslState>((set, get) => ({
       fdtdLastOptions: null,
     }));
   },
+
+  loadExample: (example) => {
+    get().setScript(example.source);
+    set((s) => ({
+      femSweep: {
+        ...s.femSweep,
+        start: example.bandMhz.start,
+        stop: example.bandMhz.stop,
+        portId: "",
+      },
+      fdtdControls: { ...s.fdtdControls, portId: "" },
+    }));
+  },
+
+  setFemSweep: (patch) =>
+    set((s) => ({ femSweep: { ...s.femSweep, ...patch } })),
+
+  setFdtdControls: (patch) =>
+    set((s) => ({ fdtdControls: { ...s.fdtdControls, ...patch } })),
 
   setParamValue: (key, value) =>
     set((s) => ({ paramValues: { ...s.paramValues, [key]: value } })),

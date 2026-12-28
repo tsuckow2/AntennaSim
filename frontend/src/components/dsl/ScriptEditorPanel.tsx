@@ -7,7 +7,7 @@
  * below the editor with their phase label.
  */
 
-import { useCallback, useState } from "react";
+import { useCallback } from "react";
 import { Button } from "../ui/Button";
 import { useDslStore } from "../../stores/dslStore";
 import { EXAMPLE_SCRIPTS, exampleForSource } from "../../data/exampleScripts";
@@ -29,14 +29,15 @@ function isScriptDiagnostic(d: ScriptDiagnostic | IRDiagnostic): d is ScriptDiag
 }
 
 export function ScriptEditorPanel() {
-  const [femSweep, setFemSweep] = useState({ start: 880, stop: 936, steps: 1, mesh: 0.015, z0: 50, portId: "" });
-  // FDTD shares the FEM sweep's start/stop MHz above (the band belongs
-  // to the model, not the solver); these are the FDTD-specific knobs.
-  // cellMm 0 = auto-derive the fine-cell size in the solver.
-  // 100k steps: a 30k record is far too short for a patch ringdown
-  // (tail ~0.21, S11min badly understated — measured 2026-12-20);
-  // provisional snapshots show progress long before it finishes.
-  const [fdtd, setFdtd] = useState<{ points: number; steps: number; engine: FDTDEngineChoice; cellMm: number; portId: string; farField: boolean }>({ points: 61, steps: 100000, engine: "auto", cellMm: 0, portId: "", farField: true });
+  // Sweep/FDTD controls live in dslStore: this panel is mounted twice
+  // (desktop aside + mobile sheet), and component-local state let the
+  // instances diverge on the band. FDTD shares the FEM sweep's
+  // start/stop MHz (the band belongs to the model, not the solver).
+  const femSweep = useDslStore((s) => s.femSweep);
+  const setFemSweep = useDslStore((s) => s.setFemSweep);
+  const fdtd = useDslStore((s) => s.fdtdControls);
+  const setFdtd = useDslStore((s) => s.setFdtdControls);
+  const loadExample = useDslStore((s) => s.loadExample);
   const script = useDslStore((s) => s.script);
   const setScript = useDslStore((s) => s.setScript);
   const status = useDslStore((s) => s.status);
@@ -81,17 +82,10 @@ export function ScriptEditorPanel() {
     (e: React.ChangeEvent<HTMLSelectElement>) => {
       const example = EXAMPLE_SCRIPTS.find((ex) => ex.id === e.target.value);
       if (!example) return;
-      setScript(example.source);
-      setFemSweep((prev) => ({
-        ...prev,
-        start: example.bandMhz.start,
-        stop: example.bandMhz.stop,
-        portId: "",
-      }));
-      setFdtd((prev) => ({ ...prev, portId: "" }));
+      loadExample(example);
       void runScript();
     },
-    [setScript, runScript],
+    [loadExample, runScript],
   );
 
   const isRunning = status === "running";

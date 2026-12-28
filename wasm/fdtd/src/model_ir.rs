@@ -38,6 +38,19 @@
 //! negative-normal side of their top face, so a 35 µm copper box
 //! still lands as a PEC sheet instead of vanishing between samples.
 //!
+//! Horizontal conductor sheets land on Ex/Ey cell centres: when the
+//! fine z region is bounded by horizontal sheets (the patch stack:
+//! ground at the bottom, patch at the top), d_z is snapped so the
+//! sheet span is an integer number of cells and the fine segment is
+//! shifted half a cell, putting both sheets on sample planes
+//! instead of half a cell inside the substrate (embedded sheets
+//! depressed parametric Snyder f0 by ~35 MHz, measured 2026-12-28).
+//! Dielectric blending is harmonic in the two directions transverse
+//! to each E component and arithmetic along its edge — the same
+//! blend-mode-2 rule the production patch voxelization uses — so a
+//! sample straddling a dielectric interface sees the series
+//! combination, not the arithmetic mean.
+//!
 //! Ports: a vertical lumped port drives the Ez column between its
 //! terminals (`port_span` cells, Norton source, Rs = port
 //! impedance). A coax port drives a single gap cell in a
@@ -354,6 +367,7 @@ pub fn derive(
             y: f64,
             ground_z: f64,
             pin_top_z: f64,
+            pin_half: f64,
             diel_mat: usize,
         },
     }
@@ -452,6 +466,7 @@ pub fn derive(
                 y: cy,
                 ground_z,
                 pin_top_z,
+                pin_half: half_pin,
                 diel_mat,
             }
         }
@@ -598,6 +613,42 @@ pub fn derive(
             ));
         }
     }
+    // Sheet-on-centres: horizontal sheets bounding the fine z
+    // region (ground/patch stack). Snap d_z so the sheet span is an
+    // integer number of cells (only when the snap is small — a
+    // user cell_size_m far from a divisor keeps its size and the
+    // old embedded-sheet behaviour).
+    let sheet_planes_z: Vec<f64> = shapes
+        .iter()
+        .filter_map(|sh| match sh {
+            Shape::Sheet { axis: 2, plane, .. } => Some(*plane),
+            _ => None,
+        })
+        .collect();
+    let mut d_z = d_z;
+    let sheet_centre_z = if sheet_planes_z.len() >= 2 {
+        let lo = sheet_planes_z.iter().fold(f64::INFINITY, |a, &b| a.min(b));
+        let hi = sheet_planes_z
+            .iter()
+            .fold(f64::NEG_INFINITY, |a, &b| a.max(b));
+        let span = hi - lo;
+        let bounds_match =
+            (lo - fine_lo[2]).abs() <= 0.51 * d_z && (hi - fine_hi[2]).abs() <= 0.51 * d_z;
+        if span > 0.0 && bounds_match {
+            let n = (span / d_z).round().max(3.0);
+            let snapped = span / n;
+            if (snapped / d_z - 1.0).abs() <= 0.15 {
+                d_z = snapped;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     let d_fine = [d_xy, d_xy, d_z];
     let d_coarse = [
         (4.0 * d_xy).min(lambda_stop / 15.0).max(d_xy),
@@ -651,15 +702,41 @@ pub fn derive(
                 planes.push([x, y, pin_top_z][a]);
             }
         }
-        axes.push(build_axis(
-            dom_lo[a],
-            dom_hi[a],
-            fine_lo[a],
-            fine_hi[a],
-            &planes,
-            d_fine[a],
-            d_coarse[a],
-        ));
+        if a == 2 && sheet_centre_z {
+            // Shift the fine segment half a cell so the bounding
+            // sheets sit on Ex/Ey centres. Keep only interior
+            // planes that fall on the shifted cell boundaries
+            // (plane - fine_lo = (n - 1/2) d_z); other planes are
+            // handled by voxelization blending and must not split
+            // the segment into off-phase cells.
+            let kept: Vec<f64> = planes
+                .iter()
+                .copied()
+                .filter(|p| {
+                    let t = (p - fine_lo[a]) / d_fine[a] + 0.5;
+                    (t - t.round()).abs() < 1e-6
+                })
+                .collect();
+            axes.push(build_axis(
+                dom_lo[a],
+                dom_hi[a],
+                fine_lo[a] - d_fine[a] / 2.0,
+                fine_hi[a] + d_fine[a] / 2.0,
+                &kept,
+                d_fine[a],
+                d_coarse[a],
+            ));
+        } else {
+            axes.push(build_axis(
+                dom_lo[a],
+                dom_hi[a],
+                fine_lo[a],
+                fine_hi[a],
+                &planes,
+                d_fine[a],
+                d_coarse[a],
+            ));
+        }
     }
     let (xb, dxc) = axes.remove(0);
     let (yb, dyc) = axes.remove(0);
@@ -689,7 +766,7 @@ pub fn derive(
             })
             .unwrap()
     };
-    let (src_i, src_j, src_k, port_span) = match port_kind {
+    let (src_i, src_j, src_k, port_span, loop_margin) = match port_kind {
         PortKind::Lumped { x, y, z_lo, z_hi } => {
             let i = nearest_centre(&|i| grid.xe(i), nx, x);
             let j = nearest_centre(&|j| grid.ye(j), ny, y);
@@ -707,13 +784,14 @@ pub fn derive(
                 let idx = grid.ez_idx(i, j, k);
                 mat.pec_z[idx] = 0;
             }
-            (i, j, k_lo, k_hi - k_lo)
+            (i, j, k_lo, k_hi - k_lo, 2isize)
         }
         PortKind::Coax {
             x,
             y,
             ground_z,
             pin_top_z,
+            pin_half,
             diel_mat,
         } => {
             let i = nearest_centre(&|i| grid.xe(i), nx, x);
@@ -731,11 +809,27 @@ pub fn derive(
             if src_k >= nz {
                 return Err("model_ir: coaxPort gap cell outside the domain".into());
             }
-            // Pin as Ez PEC plus-cross (radius 1) above the gap to
-            // the patch — the production post. A single Ez column
-            // leaves the port open (R~5, X~-2000, measured); a
-            // solid pin box shorts it (tangential PEC tube).
-            for (di, dj) in [(0isize, 0isize), (1, 0), (-1, 0), (0, 1), (0, -1)] {
+            // Pin as Ez PEC plus-cross above the gap to the patch —
+            // the production post. A single Ez column leaves the
+            // port open (R~5, X~-2000, measured); a solid pin box
+            // shorts it (tangential PEC tube). The cross radius
+            // scales with the physical pin diameter, not the cell
+            // size: radius 1 at the fine auto cell (0.263 mm) made
+            // the post 0.79 mm across vs the 1.3 mm pin, and
+            // refining xy shrank the feed (f0 fell 2295 -> 2259.9
+            // MHz, measured 2026-12-27). Span (2r+1) cells tracks
+            // 2*pin_half; at 0.5 mm cells r=1, the production post.
+            let pin_radius = (((2.0 * pin_half / d_xy) - 1.0) / 2.0)
+                .round()
+                .clamp(1.0, 8.0) as isize;
+            let mut post_cells = vec![(0isize, 0isize)];
+            for d in 1..=pin_radius {
+                post_cells.push((d, 0));
+                post_cells.push((-d, 0));
+                post_cells.push((0, d));
+                post_cells.push((0, -d));
+            }
+            for (di, dj) in post_cells {
                 let ii = (i as isize + di) as usize;
                 let jj = (j as isize + dj) as usize;
                 for k in 0..=nz {
@@ -781,7 +875,7 @@ pub fn derive(
             mat.pec_z[idx] = 0;
             let dm = mats[diel_mat];
             mat.set_dielectric(2, idx, dm.eps_r as f32, dm.sigma as f32, dt);
-            (i, j, src_k, 1)
+            (i, j, src_k, 1, pin_radius + 1)
         }
     };
     if src_i < 1 || src_j < 1 || src_i + 1 >= nx || src_j + 1 >= ny {
@@ -792,14 +886,14 @@ pub fn derive(
         src_j,
         src_k,
         k_loop: src_k,
-        hx_j_lo: src_j.saturating_sub(2),
-        hx_j_hi: (src_j + 3).min(ny),
-        hx_i0: src_i.saturating_sub(2),
-        hx_i1: (src_i + 3).min(nx),
-        hy_i_lo: src_i.saturating_sub(2),
-        hy_i_hi: (src_i + 3).min(nx),
-        hy_j0: src_j.saturating_sub(2),
-        hy_j1: (src_j + 3).min(ny),
+        hx_j_lo: src_j.saturating_sub(loop_margin as usize),
+        hx_j_hi: (src_j + loop_margin as usize + 1).min(ny),
+        hx_i0: src_i.saturating_sub(loop_margin as usize),
+        hx_i1: (src_i + loop_margin as usize + 1).min(nx),
+        hy_i_lo: src_i.saturating_sub(loop_margin as usize),
+        hy_i_hi: (src_i + loop_margin as usize + 1).min(nx),
+        hy_j0: src_j.saturating_sub(loop_margin as usize),
+        hy_j1: (src_j + loop_margin as usize + 1).min(ny),
     };
     Ok(Derived {
         grid,
@@ -950,13 +1044,14 @@ fn voxelize(
                                 continue;
                             }
                         }
-                        let f = overlap_fraction(
+                        let factors = overlap_axis_factors(
                             shape,
                             &ext,
                             mats[shape.mat()].conductor,
                             comp,
                             d_fine,
                         );
+                        let f: f64 = factors.iter().product();
                         if f <= 0.0 {
                             continue;
                         }
@@ -971,7 +1066,18 @@ fn voxelize(
                             // and patch sheet cells, and clearing
                             // them punches a hole that disconnects
                             // the pin from both (port open, measured).
-                            eps = eps * (1.0 - f) + m.eps_r * f;
+                            // Blend harmonic transverse / arithmetic
+                            // along-edge (production blend mode 2):
+                            // the transverse fraction combines in
+                            // series, the along-edge fraction in
+                            // parallel. Arithmetic everywhere gave
+                            // the patch-plane layer eps 2.7 (sheet
+                            // on centre) or 4.4 (embedded) vs the
+                            // production 1.63, loading f0 down.
+                            let f_along = factors[comp];
+                            let f_trans = f / f_along.max(1e-12);
+                            let eps_h = 1.0 / (f_trans / m.eps_r + (1.0 - f_trans) / eps);
+                            eps = eps * (1.0 - f_along) + eps_h * f_along;
                             sigma = sigma * (1.0 - f) + m.sigma * f;
                         }
                     }
@@ -991,7 +1097,8 @@ fn voxelize(
     }
 }
 
-/// Fraction of the dual cell covered by `shape`. Sheets and thin
+/// Per-axis fractions of the dual cell covered by `shape` (their
+/// product is the volume fraction). Sheets and thin
 /// conductor boxes expand to one dual cell centred on the sheet
 /// plane / box centre along the thin axis, so the tangential PEC
 /// sample nearest the plane wins. Expanding only below the plane
@@ -999,13 +1106,13 @@ fn voxelize(
 /// substrate — an air gap in series with the cavity that shifts
 /// the resonance up by ~50%. The normal component is never
 /// expanded (see voxelize).
-fn overlap_fraction(
+fn overlap_axis_factors(
     shape: &Shape,
     ext: &[(f64, f64); 3],
     conductor: bool,
     comp: usize,
     d_fine: [f64; 3],
-) -> f64 {
+) -> [f64; 3] {
     let (lo, hi) = shape.bounds();
     // Sheet / thin-box axis factor: 1 only for the tangential
     // sample whose centre is nearest the plane (within half a
@@ -1020,9 +1127,9 @@ fn overlap_fraction(
             0.0
         }
     };
-    let mut f = 1.0f64;
+    let mut factors = [1.0f64; 3];
     for a in 0..3 {
-        let factor = match *shape {
+        factors[a] = match *shape {
             Shape::Sheet { axis, plane, .. } if a == axis => nearest(axis, plane),
             Shape::Box { .. } if conductor && a != comp && hi[a] - lo[a] < d_fine[a] => {
                 nearest(a, (lo[a] + hi[a]) / 2.0)
@@ -1031,13 +1138,10 @@ fn overlap_fraction(
                 let overlap = (hi[a].min(ext[a].1) - lo[a].max(ext[a].0)).max(0.0);
                 overlap / (ext[a].1 - ext[a].0)
             }
-        };
-        f *= factor;
-        if f == 0.0 {
-            break;
         }
+        .min(1.0);
     }
-    f.min(1.0)
+    factors
 }
 
 #[cfg(test)]
@@ -1134,6 +1238,77 @@ mod tests {
         );
         assert!(cells > 6_000_000, "cells {cells} not finer than the old mesh");
         assert!(cells < MAX_CELLS, "cells {cells} over cap");
+    }
+
+    #[test]
+    fn derive_snyder_sheets_on_centres_pin_scaled_harmonic_eps() {
+        // Builder band derivation (fine auto cell).
+        let d = derive(&snyder_model(), None, None, 1.8e9, 3.0e9, 0.2).expect("derive");
+        // Ground (z=0) and patch (z=1.575mm) on Ex/Ey centres.
+        for target in [0.0f32, 0.001575] {
+            let err = (0..d.grid.nz)
+                .map(|k| (d.grid.ze(k) - target).abs())
+                .fold(f32::INFINITY, f32::min);
+            assert!(err < 1e-6, "no centre at {target}, closest err {err}");
+        }
+        // Pin post radius scaled to the 1.3 mm pin: at 0.263 mm
+        // cells radius 2, so Ez PEC two cells along +x from the
+        // source column above the gap; loop margin encloses it.
+        let k = d.feed.src_k + 1;
+        let arm = d.grid.ez_idx(d.feed.src_i + 2, d.feed.src_j, k);
+        assert_eq!(d.mat.pec_z[arm], 1, "pin arm radius 2");
+        assert_eq!(d.feed.hx_i0, d.feed.src_i - 3, "loop margin");
+        // Harmonic transverse eps at the patch plane: Ex sample at
+        // patch centre, k on the patch plane, straddles FR-4/air
+        // half/half transversely -> eps ~1.63, not arithmetic 2.7.
+        // cb = dt/(eps0*eps_r) up to the small loss factor.
+        let eps_of = |cb: f32| d.dt / (8.854_187_817e-12 * cb);
+        let k_patch = (0..d.grid.nz)
+            .min_by(|&a, &b| {
+                (d.grid.ze(a) - 0.001575)
+                    .abs()
+                    .partial_cmp(&(d.grid.ze(b) - 0.001575).abs())
+                    .unwrap()
+            })
+            .unwrap();
+        let i_mid = (0..d.grid.nx)
+            .min_by(|&a, &b| {
+                d.grid
+                    .xe(a)
+                    .abs()
+                    .partial_cmp(&d.grid.xe(b).abs())
+                    .unwrap()
+            })
+            .unwrap();
+        let j_mid = (0..d.grid.ny)
+            .min_by(|&a, &b| {
+                d.grid
+                    .ye(a)
+                    .abs()
+                    .partial_cmp(&d.grid.ye(b).abs())
+                    .unwrap()
+            })
+            .unwrap();
+        // Patch PEC covers the patch footprint at k_patch; probe
+        // Ex just outside the patch edge in x, still over substrate.
+        let i_edge = (0..d.grid.nx)
+            .filter(|&i| d.grid.xe(i) > 0.02 && d.grid.xe(i) < 0.04)
+            .next()
+            .unwrap();
+        let idx = d.grid.ex_idx(i_edge, j_mid, k_patch);
+        let eps_patch_plane = eps_of(d.mat.cb_x[idx]);
+        assert!(
+            (1.4..1.9).contains(&eps_patch_plane),
+            "patch-plane eps {eps_patch_plane}, want harmonic ~1.63"
+        );
+        // Interior substrate layer: full FR-4.
+        let k_mid = k_patch - 4;
+        let idx = d.grid.ex_idx(i_mid, j_mid, k_mid);
+        let eps_interior = eps_of(d.mat.cb_x[idx]);
+        assert!(
+            (4.2..4.6).contains(&eps_interior),
+            "interior eps {eps_interior}, want 4.4"
+        );
     }
 
     fn lumped_model(pos: [f64; 3], neg: [f64; 3]) -> ModelIr {

@@ -88,6 +88,41 @@ export function failFdtdRun(
  * settle early; S11 depth and bandwidth keep moving until the
  * tail is well down, so the wording stays provisional throughout.
  */
+/**
+ * Short-record warning for a FINAL result, or null when the record
+ * settled. A run that ends with tail > ~0.01 (or never finds a
+ * resonance) has not rung down: S11 depth/bandwidth are
+ * understated, and far-field gain/efficiency — which divide by
+ * accepted power from the same truncated record — are artifacts,
+ * even though Dmax and the flux-ratio self-check stay sound.
+ * Provisional snapshots carry provisionalGuidance instead; this is
+ * the final-result equivalent so a 30k-step run no longer presents
+ * artifact numbers clean.
+ */
+export function finalResultWarning(result: FDTDSimulationResult): string | null {
+  const tail = result.tail_ratio;
+  const noResonance = result.resonant_frequency_mhz == null;
+  if (Number.isFinite(tail) && tail <= 0.01 && !noResonance) return null;
+  const reasons: string[] = [];
+  if (!Number.isFinite(tail) || tail > 0.01) {
+    reasons.push(
+      `ringdown tail ${Number.isFinite(tail) ? tail.toExponential(2) : "unknown"} ` +
+        "(settled is ≲0.01)",
+    );
+  }
+  if (noResonance) reasons.push("no resonance found in band");
+  let warning =
+    `Short record: ${reasons.join("; ")}. ` +
+    "S11 depth and bandwidth are understated — run more steps for settled values.";
+  if (result.far_field?.available) {
+    warning +=
+      " Far-field gain and efficiency divide by accepted power from this " +
+      "truncated record and are artifacts here; Dmax, peak direction and " +
+      "the flux-ratio self-check remain trustworthy.";
+  }
+  return warning;
+}
+
 export function provisionalGuidance(result: FDTDSimulationResult): string {
   const tail = result.tail_ratio;
   if (!Number.isFinite(tail) || tail > 0.01) {

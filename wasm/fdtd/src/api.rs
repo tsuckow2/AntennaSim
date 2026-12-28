@@ -479,12 +479,13 @@ impl Session {
     }
 
     /// Import NTFF accumulator state produced by the WebGPU
-    /// accumulate kernel: `data` is samples×4 complex f32 pairs
-    /// ([E_a, E_b, H_a, H_b] raw DFT sums, re/im interleaved) for
-    /// `n_steps` accumulated steps — the exact layout
-    /// `Ntff::export_state` produces, narrowed to f32 on the GPU.
-    /// Replaces any CPU-accumulated state (the GPU path never steps
-    /// the CPU session). Returns the sample count.
+    /// accumulate kernel: `data` is the kernel's struct-of-arrays
+    /// layout — 8 planes of `samples` f32 (components
+    /// [E_a, E_b, H_a, H_b] × re/im raw DFT sums, plane-major) for
+    /// `n_steps` accumulated steps. Deinterleaved on import into
+    /// the same state `Ntff::export_state` produces. Replaces any
+    /// CPU-accumulated state (the GPU path never steps the CPU
+    /// session). Returns the sample count.
     pub fn import_ntff(&mut self, data: &[f32], n_steps: usize) -> Result<usize, String> {
         let ntff = self
             .ntff
@@ -504,8 +505,7 @@ impl Session {
                 self.total_steps
             ));
         }
-        let widened: Vec<f64> = data.iter().map(|&x| x as f64).collect();
-        ntff.import_state(n_steps, &widened);
+        ntff.import_state_soa(n_steps, data);
         Ok(ntff.n_samples())
     }
 

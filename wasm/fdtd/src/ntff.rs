@@ -302,12 +302,16 @@ impl Ntff {
     }
 
     /// Packed per-sample gather table for the WebGPU accumulate
-    /// kernel (`SHADER_NTFF` in gpu.rs): 14 u32 per sample —
-    /// `[e_a×4, e_b×4, h_a×2, h_b×2, axis_a, axis_b]`, where the
-    /// indices address the component field arrays (ex/ey/ez for E,
-    /// hx/hy/hz for H, chosen by axis 0/1/2) and the kernel applies
-    /// the same fixed weights as the CPU gather (E ¼, H ½ — every
-    /// gather in `new` is a plain average).
+    /// kernel (`SHADER_NTFF` in gpu.rs), struct-of-arrays: 14
+    /// planes of `n_samples` u32 each, plane k holding word k of
+    /// every sample's `[e_a×4, e_b×4, h_a×2, h_b×2, axis_a,
+    /// axis_b]` record, so the kernel's consecutive threads read
+    /// consecutive addresses (the AoS layout cost a cache line per
+    /// word per warp). The indices address the component field
+    /// arrays (ex/ey/ez for E, hx/hy/hz for H, chosen by axis
+    /// 0/1/2) and the kernel applies the same fixed weights as
+    /// the CPU gather (E ¼, H ½ — every gather in `new` is a
+    /// plain average).
     pub fn gpu_table(&self) -> Vec<u32> {
         fn axis(v: [f64; 3]) -> u32 {
             if v[0] != 0.0 {
@@ -318,22 +322,30 @@ impl Ntff {
                 2
             }
         }
-        let mut out = Vec::with_capacity(self.samples.len() * 14);
-        for s in &self.samples {
+        let n = self.samples.len();
+        let mut out = vec![0u32; n * 14];
+        for (si, s) in self.samples.iter().enumerate() {
+            let mut words = [0u32; 14];
+            let mut k = 0;
             for g in [&s.e_a, &s.e_b] {
                 for &(ix, w) in g.iter() {
                     debug_assert_eq!(w, 0.25);
-                    out.push(ix as u32);
+                    words[k] = ix as u32;
+                    k += 1;
                 }
             }
             for g in [&s.h_a, &s.h_b] {
                 for &(ix, w) in g.iter() {
                     debug_assert_eq!(w, 0.5);
-                    out.push(ix as u32);
+                    words[k] = ix as u32;
+                    k += 1;
                 }
             }
-            out.push(axis(s.a));
-            out.push(axis(s.b));
+            words[12] = axis(s.a);
+            words[13] = axis(s.b);
+            for (k, &word) in words.iter().enumerate() {
+                out[k * n + si] = word;
+            }
         }
         out
     }
@@ -366,6 +378,28 @@ impl Ntff {
             }
         }
         assert!(it.next().is_none(), "ntff state size mismatch");
+        self.steps = steps;
+    }
+
+    /// Restore accumulator state in the WebGPU kernel's
+    /// struct-of-arrays layout: 8 planes of `n_samples` f32 each
+    /// (component j of sample si at `j*n_samples + si`, components
+    /// [E_a, E_b, H_a, H_b] × re/im), single frequency — the GPU
+    /// path accumulates one frequency. Deinterleaves into the
+    /// same state `import_state` would restore from the AoS
+    /// `export_state` layout.
+    pub fn import_state_soa(&mut self, steps: usize, data: &[f32]) {
+        let n = self.samples.len();
+        assert_eq!(self.acc.len(), 1, "soa import is single-frequency");
+        assert_eq!(data.len(), n * 8, "ntff soa state size");
+        for si in 0..n {
+            for comp in 0..4 {
+                self.acc[0][si][comp] = C64::new(
+                    data[(2 * comp) * n + si] as f64,
+                    data[(2 * comp + 1) * n + si] as f64,
+                );
+            }
+        }
         self.steps = steps;
     }
 
@@ -600,4 +634,82 @@ fn gather_h(g: &YeeGrid, s: &Sample, which: usize) -> f64 {
         &g.hz
     };
     gr.iter().map(|&(ix, w)| arr[ix] as f64 * w).sum::<f64>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn small_ntff() -> (YeeGrid, Ntff) {
+        let g = YeeGrid::new(12, 11, 10, 1e-3, 1e-3, 1e-3);
+        let bx = NtffBox { i0: 2, i1: 9, j0: 2, j1: 8, k0: 2, k1: 7 };
+        let ntff = Ntff::new(&g, bx, (0.0, 0.0, 0.0), vec![2.4e9], 1e-12);
+        (g, ntff)
+    }
+
+    /// The SoA gpu_table, read plane-major as the kernel reads it,
+    /// must reproduce the CPU gather for every sample: same field
+    /// arrays (by axis), same indices, same fixed weights.
+    #[test]
+    fn gpu_table_soa_matches_cpu_gather() {
+        let (mut g, ntff) = small_ntff();
+        // Distinct values per element so a transposed index shows.
+        for (arr, base) in [
+            (&mut g.ex, 0.0f32),
+            (&mut g.ey, 1.0e6),
+            (&mut g.ez, 2.0e6),
+            (&mut g.hx, 3.0e6),
+            (&mut g.hy, 4.0e6),
+            (&mut g.hz, 5.0e6),
+        ] {
+            for (i, v) in arr.iter_mut().enumerate() {
+                *v = base + i as f32;
+            }
+        }
+        let table = ntff.gpu_table();
+        let n = ntff.n_samples();
+        assert_eq!(table.len(), n * 14);
+        let e_arr = [&g.ex, &g.ey, &g.ez];
+        let h_arr = [&g.hx, &g.hy, &g.hz];
+        for si in 0..n {
+            let word = |k: usize| table[k * n + si];
+            let (axis_a, axis_b) = (word(12) as usize, word(13) as usize);
+            let avg4 = |arr: &[f32], k0: usize| {
+                0.25 * (0..4).map(|m| arr[word(k0 + m) as usize] as f64).sum::<f64>()
+            };
+            let avg2 = |arr: &[f32], k0: usize| {
+                0.5 * (0..2).map(|m| arr[word(k0 + m) as usize] as f64).sum::<f64>()
+            };
+            let gpu = [
+                avg4(e_arr[axis_a], 0),
+                avg4(e_arr[axis_b], 4),
+                avg2(h_arr[axis_a], 8),
+                avg2(h_arr[axis_b], 10),
+            ];
+            assert_eq!(gpu, ntff.gather_at(&g, si), "sample {si}");
+        }
+    }
+
+    /// SoA accumulator import must land in exactly the state the
+    /// AoS export/import round-trip produces.
+    #[test]
+    fn import_state_soa_matches_aos() {
+        let (_g, mut ntff) = small_ntff();
+        let n = ntff.n_samples();
+        // Deterministic distinct values per (plane, sample).
+        let soa: Vec<f32> = (0..n * 8).map(|i| i as f32 * 0.5 - 17.0).collect();
+        ntff.import_state_soa(123, &soa);
+        let (steps, aos) = ntff.export_state();
+        assert_eq!(steps, 123);
+        // AoS export: sample-major [comp][re,im]; SoA: plane-major.
+        for si in 0..n {
+            for j in 0..8 {
+                assert_eq!(aos[si * 8 + j], soa[j * n + si] as f64, "si {si} j {j}");
+            }
+        }
+        // And re-importing the AoS form reproduces the same export.
+        let (_g2, mut ntff2) = small_ntff();
+        ntff2.import_state(123, &aos);
+        assert_eq!(ntff2.export_state(), (123, aos));
+    }
 }

@@ -11,7 +11,11 @@ import { useCallback, useState } from "react";
 import { Button } from "../ui/Button";
 import { useDslStore } from "../../stores/dslStore";
 import { EXAMPLE_SCRIPTS, exampleForSource } from "../../data/exampleScripts";
-import { SNYDER_FDTD_CELLS, type FDTDEngineChoice } from "../../engine/fdtd";
+import {
+  SNYDER_FDTD_CELLS,
+  SNYDER_FDTD_CELLS_FAR_FIELD,
+  type FDTDEngineChoice,
+} from "../../engine/fdtd";
 import {
   estimateFdtdSeconds,
   formatFdtdDuration,
@@ -52,8 +56,13 @@ export function ScriptEditorPanel() {
   const webgpuAvailable = typeof navigator !== "undefined" && "gpu" in navigator;
   const fdtdOnCpu = fdtd.engine === "wasm" || (fdtd.engine === "auto" && !webgpuAvailable);
   // Pre-run estimate at a Snyder-class mesh; the worker applies the
-  // CPU budget cap against the model's actual cell count.
-  const fdtdCpuPlan = planFdtdCpuRun({ cells: SNYDER_FDTD_CELLS, requestedSteps: fdtd.steps });
+  // CPU budget cap against the model's actual cell count. Far-field
+  // widens the grid for the NTFF box, so estimate with the widened
+  // count when it's on.
+  const fdtdEstimateCells = fdtd.farField
+    ? SNYDER_FDTD_CELLS_FAR_FIELD
+    : SNYDER_FDTD_CELLS;
+  const fdtdCpuPlan = planFdtdCpuRun({ cells: fdtdEstimateCells, requestedSteps: fdtd.steps });
 
   const handleChange = useCallback(
     (e: React.ChangeEvent<HTMLTextAreaElement>) => setScript(e.target.value),
@@ -222,7 +231,7 @@ export function ScriptEditorPanel() {
             </p>
           ) : (
             <p className="text-[11px] text-text-secondary">
-              Estimated WebGPU time at a Snyder-class mesh: ~{formatFdtdDuration(estimateFdtdSeconds(SNYDER_FDTD_CELLS, fdtd.steps, "fdtd-webgpu"))} for {fdtd.steps.toLocaleString()} steps (hardware varies).
+              Estimated WebGPU time at a Snyder-class mesh: ~{formatFdtdDuration(estimateFdtdSeconds(fdtdEstimateCells, fdtd.steps, "fdtd-webgpu", fdtd.farField))} for {fdtd.steps.toLocaleString()} steps (hardware varies{fdtd.farField ? "; includes far-field accumulation" : ""}).
             </p>
           )}
           {fdtdStatus === "cancelled" && <p className="text-[11px] text-text-secondary">FDTD run cancelled; last provisional result is stale.</p>}

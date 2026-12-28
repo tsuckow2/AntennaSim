@@ -565,7 +565,7 @@ describe("worker-fdtd engine selection (fake module + fake GPU)", () => {
 
   it("caps a long CPU record to the budget and labels it", async () => {
     const { solveFDTDWithModule } = await import("../worker-fdtd");
-    // Snyder-sized grid: 30k requested steps caps to 5,688.
+    // Snyder-sized grid: the 170k preset default caps to 5,688.
     const { exports, seenRequests } = makeFakeExports({ cells: 6_328_080 });
     const totals: number[] = [];
     const result = await solveFDTDWithModule(
@@ -575,12 +575,12 @@ describe("worker-fdtd engine selection (fake module + fake GPU)", () => {
       undefined,
     );
     expect(result.steps).toBe(5688);
-    expect(result.requested_steps).toBe(30000);
-    expect(result.fallback_notice).toContain("capped the record at 5,688 of 30,000");
+    expect(result.requested_steps).toBe(170000);
+    expect(result.fallback_notice).toContain("capped the record at 5,688 of 170,000");
     expect(totals[totals.length - 1]).toBe(5688);
     // Probe session (requested steps) then the capped session;
     // worker-level fields never reach Rust.
-    expect(seenRequests.map((r) => r.steps)).toEqual([30000, 5688]);
+    expect(seenRequests.map((r) => r.steps)).toEqual([170000, 5688]);
     expect(seenRequests[1]).not.toHaveProperty("engine");
     expect(seenRequests[1]).not.toHaveProperty("allow_long_cpu_run");
   });

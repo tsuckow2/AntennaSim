@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { SNYDER_FDTD_CELLS } from "../fdtd";
+import {
+  SNYDER_FDTD_CELLS,
+  SNYDER_FDTD_CELLS_FAR_FIELD,
+  SNYDER_FDTD_PRESET,
+} from "../fdtd";
 import {
   estimateFdtdSeconds,
   fdtdCappedRecordNote,
@@ -23,6 +27,38 @@ describe("fdtd fallback policy (slice 4)", () => {
     const seconds = estimateFdtdSeconds(SNYDER_FDTD_CELLS, 170000, "fdtd-webgpu");
     expect(seconds).toBeGreaterThan(600);
     expect(seconds).toBeLessThan(1000);
+  });
+
+  it("preset default is the settled 170k record; far-field estimate is honest", () => {
+    expect(SNYDER_FDTD_PRESET.steps).toBe(170000);
+    // Widened grid + derated NTFF rate: ~20 min, not the old
+    // "~2 min" copy that ignored both.
+    const ff = estimateFdtdSeconds(
+      SNYDER_FDTD_CELLS_FAR_FIELD,
+      SNYDER_FDTD_PRESET.steps,
+      "fdtd-webgpu",
+      true,
+    );
+    expect(ff).toBeGreaterThan(15 * 60);
+    expect(ff).toBeLessThan(25 * 60);
+    expect(formatFdtdDuration(ff)).toBe("20 min");
+    // Same record without far-field on the plain grid: ~14 min.
+    const plain = estimateFdtdSeconds(
+      SNYDER_FDTD_CELLS,
+      SNYDER_FDTD_PRESET.steps,
+      "fdtd-webgpu",
+    );
+    expect(plain).toBeLessThan(ff);
+    // CPU fallback still caps the 170k default, against the
+    // widened grid when far-field is on.
+    const cpuPlan = planFdtdCpuRun({
+      cells: SNYDER_FDTD_CELLS_FAR_FIELD,
+      requestedSteps: SNYDER_FDTD_PRESET.steps,
+    });
+    expect(cpuPlan.capped).toBe(true);
+    expect(cpuPlan.steps).toBe(fdtdCpuStepBudget(SNYDER_FDTD_CELLS_FAR_FIELD));
+    expect(cpuPlan.steps).toBeLessThan(fdtdCpuStepBudget(SNYDER_FDTD_CELLS));
+    expect(cpuPlan.estimatedSeconds).toBeLessThanOrEqual(30 * 60);
   });
 
   it("caps the Snyder record to the ~30 min CPU budget", () => {

@@ -30,10 +30,20 @@ def renumber(wgsl):
         return '@group(%d) @binding(%d)' % (GROUP[b], b)
     return re.sub(r'@group\(0\) @binding\((\d+)\)', lambda m: '@group(%d) @binding(%s)' % (GROUP[int(m.group(1))], m.group(1)), wgsl)
 
-# declared storage/uniform vars: name -> (binding, kind)
+# declared storage/uniform vars: name -> (binding, kind, rw)
+# Access is per-module in gpu.rs (the NTFF module reads the field
+# buffers the update modules write); this global table merges by
+# OR so a buffer any module writes stays read_write here. The
+# bench layouts derive from this table and the bench never
+# dispatches ntff_accumulate, so OR is the safe merge. (The UI
+# extractor additionally keeps per-module access for its layouts.)
 DECL = {}
 for m in re.finditer(r'@group\(\d+\) @binding\((\d+)\) var<(\w+)(?:,\s*(\w+))?> (\w+):', src):
     b, kind, rw, name = int(m.group(1)), m.group(2), m.group(3), m.group(4)
+    prev = DECL.get(name)
+    if prev is not None:
+        assert prev[0] == b and prev[1] == kind, (name, prev, (b, kind, rw))
+        rw = 'read_write' if 'read_write' in (prev[2], rw) else rw
     DECL[name] = (b, kind, rw)
 
 def fn_bodies(wgsl):

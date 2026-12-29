@@ -585,6 +585,14 @@ pub fn derive(
                     d_xy = d_xy.min(dims[2] / 6.0);
                 }
             }
+            // Substrate z resolution: thick/16. At thick/8 the
+            // boundary layers at the sheets (eps ~1.63 half/half
+            // cells) were 0.197 mm thick on Snyder and the Ez
+            // planes sat 0.098 mm from the sheets; the production
+            // preset uses 24 layers (0.066 mm). Matched-record
+            // screening arms 2026-12-28: thick/8 dip 2267.5 MHz,
+            // thick/16 dip 2332.1 MHz (+64.6) vs preset 2399.6 —
+            // the dominant remaining parametric f0 error.
             let mut d_z = d_xy;
             for shape in &shapes {
                 let (lo, hi) = shape.bounds();
@@ -593,7 +601,7 @@ pub fn derive(
                     && thick > 0.0
                     && thick <= (hi[0] - lo[0]).min(hi[1] - lo[1]) / 4.0
                 {
-                    d_z = d_z.min(thick / 8.0);
+                    d_z = d_z.min(thick / 16.0);
                 }
             }
             if let PortKind::Lumped { z_lo, z_hi, .. } = port_kind {
@@ -650,10 +658,14 @@ pub fn derive(
         false
     };
     let d_fine = [d_xy, d_xy, d_z];
+    // Coarse z decoupled from the fine dz: 8*d_z keeps the coarse
+    // size the thick/8 rule produced (thick/2 on Snyder, 0.79 mm)
+    // instead of shrinking the graded/CPML region with dz — at
+    // 4*d_z the thick/16 grid blew the cell cap (21.6M cells).
     let d_coarse = [
         (4.0 * d_xy).min(lambda_stop / 15.0).max(d_xy),
         (4.0 * d_xy).min(lambda_stop / 15.0).max(d_xy),
-        (4.0 * d_z).min(lambda_stop / 15.0).max(d_z),
+        (8.0 * d_z).min(lambda_stop / 15.0).max(d_z),
     ];
 
     // --- domain padding ---

@@ -14,6 +14,7 @@
 
 import { useCallback } from "react";
 import type { ParamSchema, ParamDefinition, VectorParamDefinition } from "../../utils/param-schema";
+import { isParamModified } from "../../utils/param-schema";
 import { Slider } from "../ui/Slider";
 import { NumberInput } from "../ui/NumberInput";
 
@@ -128,11 +129,46 @@ function VectorField({
   );
 }
 
+function ResetButton({
+  paramKey,
+  def,
+  value,
+  onChange,
+}: {
+  paramKey: string;
+  def: ParamDefinition;
+  value: unknown;
+  onChange: (key: string, value: unknown) => void;
+}) {
+  const modified = isParamModified(def, value);
+  const deflt = (def as { default?: unknown }).default;
+  // Fixed-size slot is always reserved so the field never shifts
+  // when the button appears; unmodified params show nothing.
+  return (
+    <span className="shrink-0 w-4 flex justify-center pt-0.5">
+      {modified && (
+        <button
+          type="button"
+          title={`Reset ${def.title ?? paramKey} to default (${JSON.stringify(deflt)})`}
+          aria-label={`Reset ${def.title ?? paramKey} to default`}
+          onClick={() =>
+            onChange(paramKey, Array.isArray(deflt) ? [...deflt] : deflt)
+          }
+          className="text-[11px] leading-none text-text-secondary/60 hover:text-accent
+            bg-transparent border-none p-0 cursor-pointer"
+        >
+          ↺
+        </button>
+      )}
+    </span>
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Per-param renderer
 // ---------------------------------------------------------------------------
 
-function ParamField({
+function ParamFieldControl({
   paramKey,
   def,
   value,
@@ -222,6 +258,22 @@ function ParamField({
     default:
       return null;
   }
+}
+
+function ParamField(props: {
+  paramKey: string;
+  def: ParamDefinition;
+  value: unknown;
+  onChange: (key: string, value: unknown) => void;
+}) {
+  return (
+    <div className="flex items-start gap-1">
+      <div className="flex-1 min-w-0">
+        <ParamFieldControl {...props} />
+      </div>
+      <ResetButton {...props} />
+    </div>
+  );
 }
 
 // ---------------------------------------------------------------------------

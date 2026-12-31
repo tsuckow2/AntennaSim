@@ -25,8 +25,9 @@ describe("EXAMPLE_SCRIPTS", () => {
     expect(airgap.bandMhz).toEqual({ start: 850, stop: 990 });
     for (const example of [fr4, airgap]) {
       expect(example.source).toContain("918.5");
-      expect(example.source).toContain("trimAllowance");
     }
+    expect(fr4.source).toContain("trimAllowance");
+    expect(airgap.source).toContain("trimStripsRemaining");
   });
 
   it("every example executes to a ModelIR with a port", async () => {

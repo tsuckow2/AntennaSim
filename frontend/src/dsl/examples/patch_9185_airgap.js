@@ -34,10 +34,18 @@
 // centre bridge disconnects the tabs and costs ~2 dB, and a
 // continuous full-width groove must never be used. Cutting tabs
 // back raises
-// f0 ~7.3 MHz per mm. Here patchLength is the target length and
-// trimAllowance the extra fabricated length (123+6=129 as
-// fabricated); reduce trimAllowance in 0.5 mm steps to simulate
-// successive cuts. The -x edge and feed stay fixed.
+// f0 ~7.3 MHz per mm (1 strip = 1 mm). Here patchLength is the
+// main patch body length (122 mm, fully trimmed) and the integer
+// trimStripsRemaining (0-7, default 7) counts the 1 mm scored
+// strips still attached: total length = patchLength +
+// trimStripsRemaining (122+7=129 as fabricated, 122+0=122 fully
+// cut). Reduce trimStripsRemaining by 1 to simulate each knife
+// cut -- cut strips REMAIN in the geometry as floating copper,
+// bridges severed and shifted 0.5 mm clear of the element, so
+// they are no longer electrically connected (parasitic coupling
+// of the detached strips is part of the simulation).
+// (This replaces the old trimAllowance mm parameter.) The -x
+// edge and feed stay fixed.
 //
 // FDTD note: auto cell derives from the 1.6 mm carrier and
 // exceeds the cell cap on this large board; set Cell mm ~1.5-2
@@ -49,8 +57,8 @@ function defineParams() {
     version: 1,
     title: "918.5 MHz patch — air-gapped carrier",
     params: {
-      patchLength: { type: "number", default: 123, min: 95, max: 150, step: 0.5, unit: "mm" },
-      trimAllowance: { type: "number", default: 6, min: 0, max: 8, step: 0.5, unit: "mm" },
+      patchLength: { type: "number", default: 122, min: 95, max: 150, step: 0.5, unit: "mm" },
+      trimStripsRemaining: { type: "int", default: 7, min: 0, max: 7, step: 1 },
       patchWidth: { type: "number", default: 120, min: 80, max: 160, step: 0.5, unit: "mm" },
       feedInset: { type: "number", default: 40, min: 15, max: 60, step: 0.5, unit: "mm" },
       gapHeight: { type: "number", default: 9, min: 5, max: 14, step: 0.5, unit: "mm" },
@@ -60,7 +68,7 @@ function defineParams() {
       standoffDiameter: { type: "number", default: 6, min: 3, max: 12, step: 0.5, unit: "mm" },
     },
     groups: [
-      { title: "Patch (trim)", params: ["patchLength", "trimAllowance", "patchWidth", "feedInset"] },
+      { title: "Patch (trim)", params: ["patchLength", "trimStripsRemaining", "patchWidth", "feedInset"] },
       { title: "Stackup", params: ["gapHeight", "boardSize", "standoffs", "standoffInset", "standoffDiameter"] },
     ],
   };
@@ -97,13 +105,15 @@ function buildModel(params, api) {
     size: [G, G, carrierT],
     material: "fr4",
   });
-  // Patch with scored trim tabs on the +x edge: main body up to
-  // L=122 (patchLength-1), then 1 mm tab strips separated by
-  // 0.3 mm score slots crossed by three 20 mm bridges. Reducing
-  // trimAllowance removes tab strips from the +x end, simulating
-  // successive knife cuts.
-  const tabZoneMm = params.trimAllowance + 1; // 7 mm as fabricated
-  const mainLengthMm = params.patchLength + params.trimAllowance - tabZoneMm;
+  // Patch with scored trim tabs on the +x edge: main body is
+  // patchLength (122 mm), then trimStripsRemaining 1 mm tab
+  // strips separated by 0.3 mm score slots crossed by three
+  // 20 mm bridges. All seven strips always exist; the first
+  // trimStripsRemaining are bridge-connected, the rest float
+  // detached (no bridges, 0.5 mm clear gap at the cut line).
+  const strips = Math.max(0, Math.min(7, Math.round(params.trimStripsRemaining)));
+  const tabZoneMm = 7;
+  const mainLengthMm = params.patchLength;
   const mainLength = mm(mainLengthMm);
   api.sheetRect("patch", {
     center: [leftEdge + mainLength / 2, 0, patchZ],
@@ -119,9 +129,12 @@ function buildModel(params, api) {
     const segMm = Math.min(1, remainingMm);
     const seg = mm(segMm);
     tabIndex += 1;
-    // Bridges across the score slot before this tab strip.
+    const connected = tabIndex <= strips;
+    if (!connected && tabIndex === strips + 1) tabX += 0.0005; // cut gap
+    // Bridges across the score slot before this tab strip --
+    // only while the strip is still attached; cutting severs them.
     let bridgeIndex = 0;
-    for (const bridgeY of [-0.04, 0, 0.04]) {
+    for (const bridgeY of connected ? [-0.04, 0, 0.04] : []) {
       bridgeIndex += 1;
       api.sheetRect(`tabBridge${tabIndex}_${bridgeIndex}`, {
         center: [tabX + slot / 2, bridgeY, patchZ],

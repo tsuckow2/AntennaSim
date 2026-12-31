@@ -156,6 +156,65 @@ function boxFromEntity(entity: BoxEntity, attribute: number, material: Material)
 }
 
 /**
+ * Resolve overlapping box volumes deterministically instead of
+ * rejecting them: physical assemblies nest boxes (a screw shaft
+ * inside a standoff body, through both PCBs). Priority: conductor
+ * boxes win over dielectric/air-like, then smaller volume wins
+ * (an insert inside a board), then id for determinism. Lower
+ * priority boxes are split around higher priority ones (box
+ * subtraction, up to 6 pieces per cut); split pieces keep the
+ * parent id/attribute so mesh hints still apply. Non-overlapping
+ * input is returned unchanged.
+ */
+export function resolveBoxOverlaps(boxes: MeshedBox[]): MeshedBox[] {
+  const volume = (b: MeshedBox): number =>
+    (b.max[0] - b.min[0]) * (b.max[1] - b.min[1]) * (b.max[2] - b.min[2]);
+  const ordered = [...boxes].sort((a, b) => {
+    if (a.conductor !== b.conductor) return a.conductor ? -1 : 1;
+    const dv = volume(a) - volume(b);
+    if (dv !== 0) return dv;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+  const subtract = (box: MeshedBox, cut: MeshedBox): MeshedBox[] => {
+    const lo: Vec3 = [
+      Math.max(box.min[0], cut.min[0]),
+      Math.max(box.min[1], cut.min[1]),
+      Math.max(box.min[2], cut.min[2]),
+    ];
+    const hi: Vec3 = [
+      Math.min(box.max[0], cut.max[0]),
+      Math.min(box.max[1], cut.max[1]),
+      Math.min(box.max[2], cut.max[2]),
+    ];
+    if (lo[0] >= hi[0] || lo[1] >= hi[1] || lo[2] >= hi[2]) return [box];
+    const pieces: MeshedBox[] = [];
+    const push = (min: Vec3, max: Vec3): void => {
+      if (min[0] < max[0] && min[1] < max[1] && min[2] < max[2]) {
+        pieces.push({ ...box, min, max });
+      }
+    };
+    // x slabs outside the cut, then y slabs within x-overlap, then z.
+    push([box.min[0], box.min[1], box.min[2]], [lo[0], box.max[1], box.max[2]]);
+    push([hi[0], box.min[1], box.min[2]], [box.max[0], box.max[1], box.max[2]]);
+    push([lo[0], box.min[1], box.min[2]], [hi[0], lo[1], box.max[2]]);
+    push([lo[0], hi[1], box.min[2]], [hi[0], box.max[1], box.max[2]]);
+    push([lo[0], lo[1], box.min[2]], [hi[0], hi[1], lo[2]]);
+    push([lo[0], lo[1], hi[2]], [hi[0], hi[1], box.max[2]]);
+    return pieces;
+  };
+  const accepted: MeshedBox[] = [];
+  for (const box of ordered) {
+    let pieces = [box];
+    for (const winner of accepted) {
+      pieces = pieces.flatMap((piece) => subtract(piece, winner));
+      if (pieces.length === 0) break;
+    }
+    accepted.push(...pieces);
+  }
+  return accepted;
+}
+
+/**
  * Convert a sheetRect entity to a MeshedSheet.
  * Only axis-aligned normals (±x, ±y, ±z) and conductive materials are supported.
  * The in-plane axes (u, v) are the two axes orthogonal to the normal, in
@@ -467,14 +526,7 @@ export function prepareFEMMeshInputs(
     ];
   }
 
-  for (let left = 0; left < boxes.length; left += 1) {
-    for (let right = left + 1; right < boxes.length; right += 1) {
-      const a = boxes[left]!;
-      const b = boxes[right]!;
-      const overlap = ([0, 1, 2] as const).every((axis) => a.min[axis] < b.max[axis] && a.max[axis] > b.min[axis]);
-      if (overlap) throw new Error(`Overlapping box volumes are ambiguous: ${a.id} and ${b.id}`);
-    }
-  }
+  boxes = resolveBoxOverlaps(boxes);
 
   if (ir.boundaries.length === 0) {
     throw new Error("missing_air_domain: a radiation or PML boundary with padding_m is required for volume FEM");

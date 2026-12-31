@@ -214,11 +214,34 @@ describe("FEM mesh pipeline", () => {
     expect(() => buildFEMMesh(ir, 0.005)).toThrow(/missing_air_domain/);
   });
 
-  it("rejects overlapping volumes before MFEM", () => {
+  it("resolves overlapping volumes by deterministic priority", () => {
     const ir = patchIR();
-    expect(() =>
-      buildFEMMesh({ ...ir, entities: [ir.entities[0]!, { ...ir.entities[0]!, id: "copy" }] }, 0.005),
-    ).toThrow(/Overlapping/);
+    // Identical duplicate: one copy wins, mesh equals the single-box mesh.
+    const dup = buildFEMMesh(
+      { ...ir, entities: [ir.entities[0]!, { ...ir.entities[0]!, id: "copy" }] },
+      0.005,
+    );
+    const single = buildFEMMesh({ ...ir, entities: [ir.entities[0]!] }, 0.005);
+    expect(dup.statistics.elements).toBe(single.statistics.elements);
+    expect(regionHistogram(dup)).toEqual(regionHistogram(single));
+    // Conductor screw nested inside a dielectric standoff through a
+    // board: conductor wins the overlap, both materials still mesh.
+    const nested: ModelIR = {
+      ...ir,
+      materials: [...ir.materials, { name: "nylon", epsilon_r: 3.5, mu_r: 1, loss_tangent: 0.01 }],
+      entities: [
+        { id: "board", kind: "box", center: [0, 0, 0], size: [0.02, 0.02, 0.002], material: "fr4" },
+        { id: "standoff", kind: "box", center: [0.006, 0.006, 0.005], size: [0.006, 0.006, 0.008], material: "nylon" },
+        { id: "screw", kind: "box", center: [0.006, 0.006, 0.004], size: [0.003, 0.003, 0.012], material: "copper" },
+        { id: "head", kind: "box", center: [0.006, 0.006, 0.0105], size: [0.0055, 0.0055, 0.001], material: "copper" },
+      ],
+    };
+    const mesh = buildFEMMesh(nested, 0.005);
+    const hist = regionHistogram(mesh);
+    // copper (1000), fr4 (1001), nylon (1002) all present.
+    expect(hist.get(1000)).toBeGreaterThan(0);
+    expect(hist.get(1001)).toBeGreaterThan(0);
+    expect(hist.get(1002)).toBeGreaterThan(0);
   });
 
   it("meshes a zero-thickness PEC sheetRect as conductor facets", () => {

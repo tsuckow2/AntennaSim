@@ -26,6 +26,7 @@ import {
   type FEMPortTerminals,
   type MeshedBox,
   type MeshedSheet,
+  resolveBoxOverlaps,
 } from "./mesh";
 
 /** Grid planes closer than this are merged. */
@@ -164,7 +165,7 @@ export function buildDelaunayMesh(ir: ModelIR, meshSizeM: number, port?: FEMPort
   const materialByName = new Map(ir.materials.map((material) => [material.name, material]));
   const sortedNames = [...materialByName.keys()].sort();
   const attributeByMaterial = new Map(sortedNames.map((name, index) => [name, FEM_REGION_MATERIAL_BASE + index]));
-  const boxes: MeshedBox[] = boxEntities.map((entity) => {
+  let boxes: MeshedBox[] = boxEntities.map((entity) => {
     const material = materialByName.get(entity.material);
     if (!material) throw new Error(`Unknown material for box ${entity.id}: ${entity.material}`);
     return boxFromEntity(entity, attributeByMaterial.get(entity.material)!, material);
@@ -175,14 +176,7 @@ export function buildDelaunayMesh(ir: ModelIR, meshSizeM: number, port?: FEMPort
     return sheetFromEntity(entity, material);
   });
 
-  for (let left = 0; left < boxes.length; left += 1) {
-    for (let right = left + 1; right < boxes.length; right += 1) {
-      const a = boxes[left]!;
-      const b = boxes[right]!;
-      const overlap = ([0, 1, 2] as const).every((axis) => a.min[axis] < b.max[axis] && a.max[axis] > b.min[axis]);
-      if (overlap) throw new Error(`Overlapping box volumes are ambiguous: ${a.id} and ${b.id}`);
-    }
-  }
+  boxes = resolveBoxOverlaps(boxes);
 
   if (ir.boundaries.length === 0) {
     throw new Error("missing_air_domain: a radiation or PML boundary with padding_m is required for volume FEM");

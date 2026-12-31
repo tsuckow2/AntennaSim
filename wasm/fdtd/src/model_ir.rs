@@ -578,7 +578,11 @@ pub fn derive(
                 }
                 if mats[shape.mat()].conductor {
                     let sheet_dim = dims[0].min(dims[1]);
-                    if sheet_dim > 0.0 {
+                    // Only radiator-scale sheets set edge resolution;
+                    // small hardware (screw heads, tabs) must not
+                    // refine the whole grid (5.5 mm head -> 0.09 mm
+                    // cells, 1.4B-cell grid on the 918.5 example).
+                    if sheet_dim > lambda_stop / 20.0 {
                         d_xy = d_xy.min(sheet_dim / 60.0);
                     }
                 } else if dims[2] > 0.0 {

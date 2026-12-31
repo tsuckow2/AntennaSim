@@ -45,3 +45,28 @@ describe("EXAMPLE_SCRIPTS", () => {
     expect(exampleForSource("")).toBeNull();
   });
 });
+
+describe("example deep links", () => {
+  it("parses ?example=<id> and falls back on unknown/missing", async () => {
+    const { exampleById, exampleFromSearch, searchForExample } = await import(
+      "../exampleScripts"
+    );
+    expect(exampleFromSearch("?example=patch_9185_airgap")?.id).toBe(
+      "patch_9185_airgap",
+    );
+    expect(exampleFromSearch("?example=snyder_coax")?.bandMhz).toEqual({
+      start: 1800,
+      stop: 3000,
+    });
+    expect(exampleFromSearch("?example=nope")).toBeNull();
+    expect(exampleFromSearch("")).toBeNull();
+    expect(exampleFromSearch("?other=1")).toBeNull();
+    expect(exampleById(null)).toBeNull();
+    expect(searchForExample("", "patch_9185_airgap")).toBe(
+      "?example=patch_9185_airgap",
+    );
+    expect(searchForExample("?example=snyder_coax&x=1", "dipole_fat_bar")).toBe(
+      "?example=dipole_fat_bar&x=1",
+    );
+  });
+});

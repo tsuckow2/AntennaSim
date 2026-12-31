@@ -18,6 +18,7 @@ import { FEMResultsPanel } from "../components/dsl/FEMResultsPanel";
 import { FDTDResultsPanel } from "../components/dsl/FDTDResultsPanel";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import { useDslStore } from "../stores/dslStore";
+import { exampleFromSearch } from "../data/exampleScripts";
 import { femGainPatternToNecPattern } from "../engine/fem";
 import { fdtdFarFieldToNecPattern } from "../engine/fdtd";
 import type { ScriptDiagnostic } from "../dsl/executor";
@@ -35,6 +36,7 @@ export function ParametricEditorPage() {
   const paramValues = useDslStore((s) => s.paramValues);
   const setParamValue = useDslStore((s) => s.setParamValue);
   const runScript = useDslStore((s) => s.runScript);
+  const loadExample = useDslStore((s) => s.loadExample);
   const result = useDslStore((s) => s.result);
   const status = useDslStore((s) => s.status);
   const femResult = useDslStore((s) => s.femResult);
@@ -63,8 +65,11 @@ export function ParametricEditorPage() {
     "script" as MobileTab,
   );
 
-  // Run the script once on mount
+  // Run the script once on mount. A ?example=<id> deep link selects
+  // that example first (unknown ids fall back to the current script).
   useEffect(() => {
+    const example = exampleFromSearch(window.location.search);
+    if (example) loadExample(example);
     void runScript();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 

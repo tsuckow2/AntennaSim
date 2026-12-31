@@ -7,10 +7,14 @@
  * below the editor with their phase label.
  */
 
-import { useCallback } from "react";
+import { useCallback, useState } from "react";
 import { Button } from "../ui/Button";
 import { useDslStore } from "../../stores/dslStore";
-import { EXAMPLE_SCRIPTS, exampleForSource } from "../../data/exampleScripts";
+import {
+  EXAMPLE_SCRIPTS,
+  exampleForSource,
+  searchForExample,
+} from "../../data/exampleScripts";
 import {
   SNYDER_FDTD_CELLS,
   SNYDER_FDTD_CELLS_FAR_FIELD,
@@ -78,15 +82,30 @@ export function ScriptEditorPanel() {
   // its suggested sweep band, and runs it. The select's value is
   // derived from source equality, so any edit flips it to "Custom".
   const currentExample = exampleForSource(script);
+  const [linkCopied, setLinkCopied] = useState(false);
   const handleExampleChange = useCallback(
     (e: React.ChangeEvent<HTMLSelectElement>) => {
       const example = EXAMPLE_SCRIPTS.find((ex) => ex.id === e.target.value);
       if (!example) return;
       loadExample(example);
+      // Keep the URL shareable: ?example=<id>, no reload.
+      window.history.replaceState(
+        null,
+        "",
+        `${window.location.pathname}${searchForExample(window.location.search, example.id)}${window.location.hash}`,
+      );
       void runScript();
     },
     [loadExample, runScript],
   );
+  const handleCopyLink = useCallback(() => {
+    if (!currentExample) return;
+    const url = `${window.location.origin}${window.location.pathname}${searchForExample(window.location.search, currentExample.id)}`;
+    void navigator.clipboard?.writeText(url).then(() => {
+      setLinkCopied(true);
+      setTimeout(() => setLinkCopied(false), 2000);
+    });
+  }, [currentExample]);
 
   const isRunning = status === "running";
   const isFemRunning = femStatus === "running";
@@ -97,8 +116,19 @@ export function ScriptEditorPanel() {
     <div className="flex flex-col h-full">
       {/* Example selector */}
       <div className="shrink-0 px-2 pt-2">
+        <div className="flex items-center justify-between">
+          <span className="text-[10px] text-text-secondary">Example</span>
+          {currentExample && (
+            <button
+              type="button"
+              onClick={handleCopyLink}
+              className="text-[10px] text-text-secondary hover:text-text-primary underline"
+            >
+              {linkCopied ? "Link copied" : "Copy link"}
+            </button>
+          )}
+        </div>
         <label className="text-[10px] text-text-secondary">
-          Example
           <select
             aria-label="Example script"
             value={currentExample?.id ?? ""}

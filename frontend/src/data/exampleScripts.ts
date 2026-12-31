@@ -83,3 +83,24 @@ export const EXAMPLE_SCRIPTS: ExampleScript[] = [
 export function exampleForSource(source: string): ExampleScript | null {
   return EXAMPLE_SCRIPTS.find((e) => e.source === source) ?? null;
 }
+
+/** The example with this id, or null. */
+export function exampleById(id: string | null | undefined): ExampleScript | null {
+  if (!id) return null;
+  return EXAMPLE_SCRIPTS.find((e) => e.id === id) ?? null;
+}
+
+/**
+ * Deep link: /parametric?example=<id> selects that example on load.
+ * Unknown or missing ids return null (caller keeps the default script).
+ */
+export function exampleFromSearch(search: string): ExampleScript | null {
+  return exampleById(new URLSearchParams(search).get("example"));
+}
+
+/** Search string linking to an example, preserving other params. */
+export function searchForExample(search: string, id: string): string {
+  const params = new URLSearchParams(search);
+  params.set("example", id);
+  return `?${params.toString()}`;
+}

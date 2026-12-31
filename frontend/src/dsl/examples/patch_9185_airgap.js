@@ -25,11 +25,15 @@
 // and is absorbed by trimming.
 //
 // Knife-cut tuning: fabricate L=129 mm with 1 mm scored copper
-// tabs down to 122 mm on the +x radiating edge. Score grooves
-// MUST leave wide/multiple bridges (100 mm bridge or three 20 mm
-// bridges simulated transparent); a narrow 20 mm centre bridge
-// disconnects the tabs and costs ~2 dB, and a continuous
-// full-width groove must never be used. Cutting tabs back raises
+// tabs down to 122 mm on the +x radiating edge. The tabs ARE
+// modelled below: seven 1 mm tab strips separated by 0.3 mm
+// score slots, each slot crossed by three 20 mm bridges
+// (y = -40/0/+40 mm) -- the FEM-transparent arrangement. Score
+// grooves MUST leave wide/multiple bridges (100 mm bridge or
+// three 20 mm bridges simulated transparent); a narrow 20 mm
+// centre bridge disconnects the tabs and costs ~2 dB, and a
+// continuous full-width groove must never be used. Cutting tabs
+// back raises
 // f0 ~7.3 MHz per mm. Here patchLength is the target length and
 // trimAllowance the extra fabricated length (123+6=129 as
 // fabricated); reduce trimAllowance in 0.5 mm steps to simulate
@@ -68,11 +72,9 @@ function buildModel(params, api) {
   const gap = mm(params.gapHeight);
   const patchZ = gap + carrierT;
   const G = mm(params.boardSize);
-  const L = mm(params.patchLength + params.trimAllowance); // as-fabricated length
   const W = mm(params.patchWidth);
   // -x radiating edge fixed; trim allowance extends the +x edge only.
   const leftEdge = -mm(params.patchLength) / 2;
-  const patchCenterX = leftEdge + L / 2;
   const probeX = leftEdge + mm(params.feedInset);
 
   api.material("copper", { epsilon_r: 1, conductivity_s_m: 5.8e7 });
@@ -95,7 +97,48 @@ function buildModel(params, api) {
     size: [G, G, carrierT],
     material: "fr4",
   });
-  api.sheetRect("patch", { center: [patchCenterX, 0, patchZ], size: [L, W], normal: [0, 0, 1], material: "copper" });
+  // Patch with scored trim tabs on the +x edge: main body up to
+  // L=122 (patchLength-1), then 1 mm tab strips separated by
+  // 0.3 mm score slots crossed by three 20 mm bridges. Reducing
+  // trimAllowance removes tab strips from the +x end, simulating
+  // successive knife cuts.
+  const tabZoneMm = params.trimAllowance + 1; // 7 mm as fabricated
+  const mainLengthMm = params.patchLength + params.trimAllowance - tabZoneMm;
+  const mainLength = mm(mainLengthMm);
+  api.sheetRect("patch", {
+    center: [leftEdge + mainLength / 2, 0, patchZ],
+    size: [mainLength, W],
+    normal: [0, 0, 1],
+    material: "copper",
+  });
+  const slot = 0.0003; // 0.3 mm score slot
+  let tabX = leftEdge + mainLength; // start of tab zone
+  let remainingMm = tabZoneMm;
+  let tabIndex = 0;
+  while (remainingMm > 1e-9) {
+    const segMm = Math.min(1, remainingMm);
+    const seg = mm(segMm);
+    tabIndex += 1;
+    // Bridges across the score slot before this tab strip.
+    let bridgeIndex = 0;
+    for (const bridgeY of [-0.04, 0, 0.04]) {
+      bridgeIndex += 1;
+      api.sheetRect(`tabBridge${tabIndex}_${bridgeIndex}`, {
+        center: [tabX + slot / 2, bridgeY, patchZ],
+        size: [slot, 0.02],
+        normal: [0, 0, 1],
+        material: "copper",
+      });
+    }
+    api.sheetRect(`trimTab${tabIndex}`, {
+      center: [tabX + slot + (seg - slot) / 2, 0, patchZ],
+      size: [seg - slot, W],
+      normal: [0, 0, 1],
+      material: "copper",
+    });
+    tabX += seg;
+    remainingMm -= segMm;
+  }
 
   if (params.standoffs) {
     const c = G / 2 - mm(params.standoffInset);

@@ -16,6 +16,17 @@ describe("EXAMPLE_SCRIPTS", () => {
     // The Snyder example must be selectable (it previously had to be
     // pasted in by hand).
     expect(ids).toContain("snyder_coax");
+    // Tom's 918.5 MHz MeshOregon patch designs (2026-12-27).
+    expect(ids).toContain("patch_9185_fr4");
+    expect(ids).toContain("patch_9185_airgap");
+    const fr4 = EXAMPLE_SCRIPTS.find((e) => e.id === "patch_9185_fr4")!;
+    const airgap = EXAMPLE_SCRIPTS.find((e) => e.id === "patch_9185_airgap")!;
+    expect(fr4.bandMhz).toEqual({ start: 880, stop: 960 });
+    expect(airgap.bandMhz).toEqual({ start: 850, stop: 990 });
+    for (const example of [fr4, airgap]) {
+      expect(example.source).toContain("918.5");
+      expect(example.source).toContain("trimAllowance");
+    }
   });
 
   it("every example executes to a ModelIR with a port", async () => {

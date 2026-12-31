@@ -13,6 +13,8 @@
 
 import PATCH908_SRC from "../dsl/examples/patch_908_directional.js?raw";
 import PATCH918_SRC from "../dsl/examples/patch_918_petg.js?raw";
+import PATCH9185_FR4_SRC from "../dsl/examples/patch_9185_fr4.js?raw";
+import PATCH9185_AIRGAP_SRC from "../dsl/examples/patch_9185_airgap.js?raw";
 import SNYDER_SRC from "../dsl/examples/snyder_coax.js?raw";
 import ANSOF_SRC from "../dsl/examples/ansof_probe_patch.js?raw";
 import DGS58_SRC from "../dsl/examples/dgs58_patch.js?raw";
@@ -38,6 +40,18 @@ export const EXAMPLE_SCRIPTS: ExampleScript[] = [
     label: "918 MHz PETG patch",
     source: PATCH918_SRC,
     bandMhz: { start: 880, stop: 960 },
+  },
+  {
+    id: "patch_9185_fr4",
+    label: "918.5 MHz patch — 1.6mm FR-4 (cheap PCB)",
+    source: PATCH9185_FR4_SRC,
+    bandMhz: { start: 880, stop: 960 },
+  },
+  {
+    id: "patch_9185_airgap",
+    label: "918.5 MHz patch — air-gapped carrier",
+    source: PATCH9185_AIRGAP_SRC,
+    bandMhz: { start: 850, stop: 990 },
   },
   {
     id: "snyder_coax",

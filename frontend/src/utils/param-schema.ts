@@ -500,3 +500,13 @@ export const PARAM_SCHEMA_JSON_SCHEMA = {
     },
   },
 } as const;
+
+/** True when a parameter's current value differs from its schema default. */
+export function isParamModified(def: ParamDefinition, value: unknown): boolean {
+  if (!("default" in def) || def.default === undefined) return false;
+  if (value === undefined) return false;
+  if (Array.isArray(def.default) || Array.isArray(value)) {
+    return JSON.stringify(value) !== JSON.stringify(def.default);
+  }
+  return value !== def.default;
+}

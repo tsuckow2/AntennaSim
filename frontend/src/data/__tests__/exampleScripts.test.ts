@@ -38,6 +38,32 @@ describe("EXAMPLE_SCRIPTS", () => {
     }
   });
 
+  it("airgap trim strips do not move when cut", async () => {
+    const airgap = EXAMPLE_SCRIPTS.find((e) => e.id === "patch_9185_airgap")!;
+    const positions = async (strips: number) => {
+      const result = await executeParametricScript(airgap.source, {
+        trimStripsRemaining: strips,
+      });
+      const tabs = result.ir!.entities.filter((e) => e.id.startsWith("trimTab"));
+      const bridges = result.ir!.entities.filter((e) =>
+        e.id.startsWith("tabBridge"),
+      );
+      return {
+        tabs: tabs.map((e) => [e.id, e.center, e.size]),
+        bridgeCount: bridges.length,
+      };
+    };
+    const full = await positions(7);
+    expect(full.tabs.length).toBe(7);
+    expect(full.bridgeCount).toBe(21);
+    for (const strips of [0, 3]) {
+      const cut = await positions(strips);
+      // Same strips at exactly the same positions; only bridges go.
+      expect(cut.tabs).toEqual(full.tabs);
+      expect(cut.bridgeCount).toBe(strips * 3);
+    }
+  });
+
   it("exampleForSource matches exact sources only", () => {
     for (const example of EXAMPLE_SCRIPTS) {
       expect(exampleForSource(example.source)?.id).toBe(example.id);

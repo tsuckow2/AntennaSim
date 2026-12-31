@@ -10,7 +10,17 @@
 // convention. Vertical through-hole SMA under the ground board:
 // ground legs solder to the ground copper, centre pin extended
 // through the ground antipad, air gap and carrier hole, soldered
-// directly to the patch -- no traces. Modelled as the coax wave
+// directly to the patch -- no traces. Both boards are modelled
+// as physical PCBs: carrier FR-4 under the patch and ground-board
+// FR-4 below the ground copper (copper UP, dielectric underneath;
+// copper-down puts FR-4 in the gap and wrecks the match).
+// Four corner standoffs (10 mm inset, 6 mm body across the gap,
+// M3 screw shaft + head) are included: FEM (2026-12-31) showed
+// nylon vs metal body is a wash -- the grounded screw is the
+// whole perturbation (~1 mm trim equivalent at the corners) --
+// so keep them at the board corners and trim in final assembly
+// with standoffs installed. Modelled as square posts (DSL has
+// no cylinders). Feed modelled as the coax wave
 // port at the through-hole; SMA body inductance is not modelled
 // and is absorbed by trimming.
 //
@@ -25,6 +35,10 @@
 // fabricated); reduce trimAllowance in 0.5 mm steps to simulate
 // successive cuts. The -x edge and feed stay fixed.
 //
+// FDTD note: auto cell derives from the 1.6 mm carrier and
+// exceeds the cell cap on this large board; set Cell mm ~1.5-2
+// for FDTD runs (FEM uses the mesh hints as authored).
+//
 // Parameter lengths are millimeters; ModelIR geometry is metres.
 function defineParams() {
   return {
@@ -37,10 +51,13 @@ function defineParams() {
       feedInset: { type: "number", default: 40, min: 15, max: 60, step: 0.5, unit: "mm" },
       gapHeight: { type: "number", default: 9, min: 5, max: 14, step: 0.5, unit: "mm" },
       boardSize: { type: "number", default: 177.8, min: 140, max: 250, step: 0.1, unit: "mm" },
+      standoffs: { type: "bool", default: true },
+      standoffInset: { type: "number", default: 10, min: 5, max: 40, step: 0.5, unit: "mm" },
+      standoffDiameter: { type: "number", default: 6, min: 3, max: 12, step: 0.5, unit: "mm" },
     },
     groups: [
       { title: "Patch (trim)", params: ["patchLength", "trimAllowance", "patchWidth", "feedInset"] },
-      { title: "Stackup", params: ["gapHeight", "boardSize"] },
+      { title: "Stackup", params: ["gapHeight", "boardSize", "standoffs", "standoffInset", "standoffDiameter"] },
     ],
   };
 }
@@ -61,10 +78,17 @@ function buildModel(params, api) {
   api.material("copper", { epsilon_r: 1, conductivity_s_m: 5.8e7 });
   api.material("fr4", { epsilon_r: 4.4, loss_tangent: 0.02 });
   api.material("ptfe", { epsilon_r: 2.1 });
+  api.material("nylon", { epsilon_r: 3.5, loss_tangent: 0.01 });
 
   // Ground board (copper up) and carrier authored whole: the SMA pin
   // is holed through the carrier by the mesher and injected across
   // the air gap.
+  // Ground PCB: FR-4 board below, copper pour on top (copper up).
+  api.box("groundBoard", {
+    center: [0, 0, -carrierT / 2],
+    size: [G, G, carrierT],
+    material: "fr4",
+  });
   api.sheetRect("ground", { center: [0, 0, 0], size: [G, G], normal: [0, 0, 1], material: "copper" });
   api.box("carrier", {
     center: [0, 0, gap + carrierT / 2],
@@ -72,6 +96,37 @@ function buildModel(params, api) {
     material: "fr4",
   });
   api.sheetRect("patch", { center: [patchCenterX, 0, patchZ], size: [L, W], normal: [0, 0, 1], material: "copper" });
+
+  if (params.standoffs) {
+    const c = G / 2 - mm(params.standoffInset);
+    const body = mm(params.standoffDiameter);
+    let n = 0;
+    for (const sx of [-1, 1]) {
+      for (const sy of [-1, 1]) {
+        n += 1;
+        const x = sx * c;
+        const y = sy * c;
+        // Nylon body across the air gap (square post approx).
+        api.box(`standoff${n}`, {
+          center: [x, y, gap / 2],
+          size: [body, body, gap],
+          material: "nylon",
+        });
+        // M3 screw shaft through ground board, gap and carrier.
+        api.box(`screw${n}`, {
+          center: [x, y, (patchZ - carrierT) / 2],
+          size: [0.003, 0.003, patchZ + carrierT],
+          material: "copper",
+        });
+        // Screw head on carrier top.
+        api.box(`screwHead${n}`, {
+          center: [x, y, patchZ + 0.0005],
+          size: [0.0055, 0.0055, 0.001],
+          material: "copper",
+        });
+      }
+    }
+  }
 
   api.coaxPort("feed", {
     center: [probeX, 0],

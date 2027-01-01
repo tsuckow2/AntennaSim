@@ -27,12 +27,16 @@
 // Knife-cut tuning: fabricate L=129 mm with 1 mm scored copper
 // tabs down to 122 mm on the +x radiating edge. The tabs ARE
 // modelled below: seven 1 mm tab strips separated by 0.3 mm
-// score slots, each slot crossed by three 20 mm bridges
-// (y = -40/0/+40 mm) -- the FEM-transparent arrangement. Score
-// grooves MUST leave wide/multiple bridges (100 mm bridge or
-// three 20 mm bridges simulated transparent); a narrow 20 mm
-// centre bridge disconnects the tabs and costs ~2 dB, and a
-// continuous full-width groove must never be used. Cutting tabs
+// score slots, each slot crossed by ten 2 mm bridges
+// (centres y = -54..+54 mm, step 12 mm). FEM sweep
+// (2026-12-31): distribution beats total width -- 10x2 mm is
+// transparent (dS11 +0.07 dB, dgain -0.01 dB vs clean) while a
+// single 20 mm centre bridge disconnects the tabs and costs
+// ~2 dB; avoid <=3 bridges unless >=20 mm each, and never use
+// a continuous full-width groove. Ten 2 mm snips per trim step
+// (20 mm of copper to cut, vs 60 mm for three 20 mm bridges).
+// bridgeCount/bridgeWidth params explore other arrangements.
+// Cutting tabs
 // back raises
 // f0 ~7.3 MHz per mm (1 strip = 1 mm). Here patchLength is the
 // main patch body length (122 mm, fully trimmed) and the integer
@@ -61,6 +65,8 @@ function defineParams() {
     params: {
       patchLength: { type: "number", default: 122, min: 95, max: 150, step: 0.5, unit: "mm" },
       trimStripsRemaining: { type: "int", default: 7, min: 0, max: 7, step: 1 },
+      bridgeCount: { type: "int", default: 10, min: 1, max: 20, step: 1 },
+      bridgeWidth: { type: "number", default: 2, min: 0.5, max: 30, step: 0.5, unit: "mm" },
       patchWidth: { type: "number", default: 120, min: 80, max: 160, step: 0.5, unit: "mm" },
       feedInset: { type: "number", default: 40, min: 15, max: 60, step: 0.5, unit: "mm" },
       gapHeight: { type: "number", default: 9, min: 5, max: 14, step: 0.5, unit: "mm" },
@@ -70,7 +76,7 @@ function defineParams() {
       standoffDiameter: { type: "number", default: 6, min: 3, max: 12, step: 0.5, unit: "mm" },
     },
     groups: [
-      { title: "Patch (trim)", params: ["patchLength", "trimStripsRemaining", "patchWidth", "feedInset"] },
+      { title: "Patch (trim)", params: ["patchLength", "trimStripsRemaining", "bridgeCount", "bridgeWidth", "patchWidth", "feedInset"] },
       { title: "Stackup", params: ["gapHeight", "boardSize", "standoffs", "standoffInset", "standoffDiameter"] },
     ],
   };
@@ -109,7 +115,9 @@ function buildModel(params, api) {
   });
   // Patch with scored trim tabs on the +x edge: main body is
   // patchLength (122 mm), then seven 1 mm tab strips separated
-  // by 0.3 mm score slots crossed by three 20 mm bridges. All
+  // by 0.3 mm score slots crossed by bridgeCount bridges of
+  // bridgeWidth mm (default 10x2 mm, centres -54..+54 step 12).
+  // All
   // seven strips always exist at their fabricated positions;
   // the first trimStripsRemaining are bridge-connected, the
   // rest float detached (bridges severed, score slot is the
@@ -135,12 +143,17 @@ function buildModel(params, api) {
     const connected = tabIndex <= strips;
     // Bridges across the score slot before this tab strip --
     // only while the strip is still attached; cutting severs them.
+    const nBridges = Math.max(1, Math.min(20, Math.round(params.bridgeCount)));
+    // Bridge centres spread over min(patchWidth-12, (n-1)*12) mm:
+    // default 10 bridges on 120 mm width => -54..+54 step 12 mm.
+    const spanMm = Math.min(params.patchWidth - 12, (nBridges - 1) * 12);
     let bridgeIndex = 0;
-    for (const bridgeY of connected ? [-0.04, 0, 0.04] : []) {
+    for (let b = 0; connected && b < nBridges; b += 1) {
       bridgeIndex += 1;
+      const bridgeYMm = nBridges === 1 ? 0 : -spanMm / 2 + (spanMm * b) / (nBridges - 1);
       api.sheetRect(`tabBridge${tabIndex}_${bridgeIndex}`, {
-        center: [tabX + slot / 2, bridgeY, patchZ],
-        size: [slot, 0.02],
+        center: [tabX + slot / 2, mm(bridgeYMm), patchZ],
+        size: [slot, mm(params.bridgeWidth)],
         normal: [0, 0, 1],
         material: "copper",
       });

@@ -41,21 +41,13 @@ import {
   assertSupportedFrequencyMhz,
   assertSupportedFrequencyRange,
 } from "../limits";
+import {
+  FEM_POINT_TIMEOUT_MS,
+  femTimeoutMessage,
+  type FEMProgressInfo,
+} from "../fem-progress";
 
-/**
- * Watchdog: maximum time without a progress message from the FEM worker before
- * the run is treated as hung.  The TypeScript H(curl) fallback solver needs
- * several minutes per frequency point on large meshes, so this is generous —
- * progress (meshing done, each solved point) resets the timer.
- */
-const FEM_POINT_TIMEOUT_MS = 15 * 60 * 1000;
-
-/** Progress update from the FEM worker for a single in-flight run. */
-export interface FEMProgressInfo {
-  pointIndex: number;
-  pointsTotal: number;
-  stage: "meshing" | "loading-native" | "solving";
-}
+export { FEM_POINT_TIMEOUT_MS, type FEMProgressInfo };
 
 /**
  * Watchdog for the FDTD worker: maximum time without a progress message
@@ -171,6 +163,9 @@ const pendingFEMRequests = new Map<string, {
   reject: (error: Error) => void;
   timeoutId: ReturnType<typeof setTimeout>;
   onProgress?: (progress: FEMProgressInfo) => void;
+  /** Last progress seen, so the watchdog message can name where the
+   * run was (stage/point/tet count) when it fired. */
+  lastProgress?: FEMProgressInfo;
 }>();
 let femWorkerListenerAttached = false;
 
@@ -184,11 +179,14 @@ function ensureFEMWorkerListener(): void {
       const pending = pendingFEMRequests.get(data.id);
       if (!pending) return;
       resetFemWatchdog(data.id);
-      pending.onProgress?.({
+      const progress: FEMProgressInfo = {
         pointIndex: data.point_index,
         pointsTotal: data.points_total,
         stage: data.stage,
-      });
+        ...(data.tet_count !== undefined ? { tetCount: data.tet_count } : {}),
+      };
+      pending.lastProgress = progress;
+      pending.onProgress?.(progress);
       return;
     }
     const pending = pendingFEMRequests.get(data.id);
@@ -209,10 +207,14 @@ function ensureFEMWorkerListener(): void {
   });
 }
 
-function rejectPendingFemRequestsAsAborted(kind: "cancelled" | "timeout", message: string): void {
+function rejectPendingFemRequestsAsAborted(
+  kind: "cancelled" | "timeout",
+  message: string | ((pending: { lastProgress?: FEMProgressInfo }) => string),
+): void {
   for (const [id, pending] of pendingFEMRequests) {
     clearTimeout(pending.timeoutId);
-    pending.reject(new FEMRunAbortedError(kind, message, createStatusOnlyFEMResult(pending.request, kind, message)));
+    const text = typeof message === "function" ? message(pending) : message;
+    pending.reject(new FEMRunAbortedError(kind, text, createStatusOnlyFEMResult(pending.request, kind, text)));
     pendingFEMRequests.delete(id);
   }
 }
@@ -224,7 +226,7 @@ function createFemWatchdog(id: string): ReturnType<typeof setTimeout> {
     if (!pending || pending.generation !== femWorkerGeneration) return;
     rejectPendingFemRequestsAsAborted(
       "timeout",
-      `FEM run timed out after ${FEM_POINT_TIMEOUT_MS / 60000} minutes without progress`,
+      (p) => femTimeoutMessage(FEM_POINT_TIMEOUT_MS, p.lastProgress),
     );
     resetFemWorker();
   }, FEM_POINT_TIMEOUT_MS);

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { EXAMPLE_SCRIPTS, exampleForSource } from "../exampleScripts";
 import { executeParametricScript } from "../../dsl/executor";
+import { estimateFEMTetCount } from "../../engine/mesh";
+import { selectFEMPort } from "../../engine/fem";
 
 describe("EXAMPLE_SCRIPTS", () => {
   it("lists every example with a unique id, label, source, and sane band", () => {
@@ -63,6 +65,36 @@ describe("EXAMPLE_SCRIPTS", () => {
       expect(cut.tabs).toEqual(full.tabs);
       expect(cut.bridgeCount).toBe(strips * 10);
     }
+  });
+
+  it("airgap suggested FEM mesh is admitted by the desktop preflight", async () => {
+    // Regression (2027-01-01): at the 15 mm default the airgap mesh
+    // estimates 911,214 tets and the desktop preflight (600k cap)
+    // rejects the run outright. The example carries a 40 mm suggested
+    // mesh; with the air grading parametric runs enable, that is
+    // 475,068 tets (530,334 ungraded) — admitted.
+    const airgap = EXAMPLE_SCRIPTS.find((e) => e.id === "patch_9185_airgap")!;
+    expect(airgap.femMeshM).toBe(0.04);
+    for (const example of EXAMPLE_SCRIPTS) {
+      if (example.femMeshM !== undefined) {
+        expect(example.femMeshM, example.id).toBeGreaterThan(0);
+      }
+    }
+    const result = await executeParametricScript(airgap.source);
+    const ir = result.ir!;
+    const port = selectFEMPort({
+      model_ir: ir,
+      start_mhz: airgap.bandMhz.start,
+      stop_mhz: airgap.bandMhz.stop,
+      steps: 1,
+      mesh_size_m: airgap.femMeshM!,
+      reference_impedance_ohms: 50,
+    });
+    expect(estimateFEMTetCount(ir, 0.015, port)).toBe(911_214);
+    expect(estimateFEMTetCount(ir, airgap.femMeshM!, port)).toBe(530_334);
+    expect(
+      estimateFEMTetCount(ir, airgap.femMeshM!, port, { airGrading: {} }),
+    ).toBe(475_068);
   });
 
   it("exampleForSource matches exact sources only", () => {

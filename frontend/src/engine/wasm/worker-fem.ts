@@ -98,6 +98,8 @@ export interface FEMWorkerProgress {
   point_index: number;
   points_total: number;
   stage: "meshing" | "loading-native" | "solving";
+  /** Tet estimate from the axis planes; present once meshing has it. */
+  tet_count?: number;
 }
 
 export type FEMWorkerResponse = FEMWorkerSuccess | FEMWorkerError | FEMWorkerProgress;
@@ -247,6 +249,7 @@ type FEMProgressCallback = (
   pointIndex: number,
   pointsTotal: number,
   stage: FEMWorkerProgress["stage"],
+  tetCount?: number,
 ) => void;
 
 async function solve(
@@ -289,6 +292,10 @@ async function solve(
   } catch (error) {
     throw meshFailure(error);
   }
+  // Report the estimate before building: the build (and then the first
+  // blocking solve point) can take a long time, and the UI label shows
+  // the tet count + large-mesh warning from this update on.
+  onProgress(0, frequencies.length, "meshing", tetCount);
   const preflight = preflightTetCount(tetCount, threadCount);
   if (preflight) throw new FEMWorkerFailure(preflight, "validating", "mesh_too_large");
   let mesh: ReturnType<typeof buildFEMMesh>;
@@ -359,7 +366,7 @@ async function solve(
     // Announce the point BEFORE solving it: a long first point otherwise
     // leaves the card on the stale "Loading solver…" label for its whole
     // duration (the reported references Run hang).
-    onProgress(pointIndex, frequencies.length, "solving");
+    onProgress(pointIndex, frequencies.length, "solving", tetCount);
     let rsp: ReturnType<typeof invokePoint>;
     try {
       rsp = invokePoint(module, packed);
@@ -382,7 +389,7 @@ async function solve(
         "worker_failure",
       );
     }
-    onProgress(pointIndex + 1, frequencies.length, "solving");
+    onProgress(pointIndex + 1, frequencies.length, "solving", tetCount);
     let farField: ReturnType<typeof unpackHcurlFarFieldBlob> | null = null;
     if (rsp.fieldBlob) {
       try {
@@ -476,7 +483,7 @@ async function solve(
 if (typeof self !== "undefined") self.onmessage = async (event: MessageEvent<FEMWorkerMessage>) => {
   const message = event.data;
   if (message.type !== "fem_simulate") return;
-  const postProgress: FEMProgressCallback = (point_index, points_total, stage) =>
+  const postProgress: FEMProgressCallback = (point_index, points_total, stage, tet_count) =>
     self.postMessage({
       type: "progress",
       id: message.id,
@@ -484,6 +491,7 @@ if (typeof self !== "undefined") self.onmessage = async (event: MessageEvent<FEM
       point_index,
       points_total,
       stage,
+      ...(tet_count !== undefined ? { tet_count } : {}),
     } satisfies FEMWorkerProgress);
   try {
     self.postMessage({ type: "success", id: message.id, generation: message.generation, result: await solve(message.request, postProgress) } satisfies FEMWorkerSuccess);

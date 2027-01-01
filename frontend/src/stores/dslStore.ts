@@ -15,6 +15,7 @@ import {
   runBrowserFDTD,
   cancelBrowserFDTD,
   type FDTDProgressInfo,
+  type FEMProgressInfo,
 } from "../engine/wasm";
 import {
   FEMRunAbortedError,
@@ -126,11 +127,11 @@ interface DslState {
   femError: string | null;
   femRequestToken: number;
   /** Latest worker progress while a FEM run is in flight (null otherwise). */
-  femProgress: {
-    pointIndex: number;
-    pointsTotal: number;
-    stage: string;
-  } | null;
+  femProgress: FEMProgressInfo | null;
+  /** Wall-clock start of the in-flight FEM run (null otherwise), for
+   * the panel's ticking elapsed timer — the worker is blocked inside
+   * one solve point, so elapsed is a main-thread concern. */
+  femStartedAt: number | null;
   fdtdStatus: FdtdRunStatus;
   fdtdResult: FDTDSimulationResult | null;
   fdtdError: string | null;
@@ -164,7 +165,8 @@ interface DslState {
 
   /** Replace the entire script source and reset execution state */
   setScript: (script: string) => void;
-  /** Load an example: replace source, apply its band, clear ports.
+  /** Load an example: replace source, apply its band and suggested
+   * FEM mesh (or the default mesh), clear ports.
    * Caller re-runs the script. Manual band edits afterwards persist
    * until another example is loaded; editing the script to custom
    * does not reset the band. */
@@ -196,6 +198,7 @@ export const useDslStore = create<DslState>((set, get) => ({
   femError: null,
   femRequestToken: 0,
   femProgress: null,
+  femStartedAt: null,
   fdtdStatus: "idle",
   fdtdResult: null,
   fdtdError: null,
@@ -225,6 +228,7 @@ export const useDslStore = create<DslState>((set, get) => ({
         state.femStatus === "running" || state.femResult ? "cancelled" : "idle",
       femError: null,
       femProgress: null,
+      femStartedAt: null,
       femRequestToken: state.femRequestToken + 1,
       fdtdStatus:
         state.fdtdStatus === "running" || state.fdtdResult || state.fdtdProvisional
@@ -247,6 +251,10 @@ export const useDslStore = create<DslState>((set, get) => ({
         ...s.femSweep,
         start: example.bandMhz.start,
         stop: example.bandMhz.stop,
+        // Like the band, the mesh belongs to the example: an example
+        // without a suggestion resets to the default rather than
+        // inheriting e.g. the airgap example's coarse 40 mm.
+        mesh: example.femMeshM ?? DEFAULT_FEM_SWEEP.mesh,
         portId: "",
       },
       fdtdControls: { ...s.fdtdControls, portId: "" },
@@ -328,7 +336,7 @@ export const useDslStore = create<DslState>((set, get) => ({
       return;
     }
     const token = state.femRequestToken + 1;
-    set({ femStatus: "running", femError: null, femProgress: null, femRequestToken: token });
+    set({ femStatus: "running", femError: null, femProgress: null, femStartedAt: Date.now(), femRequestToken: token });
     try {
       // FEM always runs in the browser via the FEM worker (native hcurl WASM
       // first, TypeScript H(curl) fallback flagged in the result warnings),
@@ -336,6 +344,14 @@ export const useDslStore = create<DslState>((set, get) => ({
       const result = await runBrowserFEM(
         {
           ...options,
+          // Air grading on for parametric runs (caller may opt out):
+          // it only coarsens pure-air padding / board-margin intervals
+          // geometrically away from the geometry — geometry resolution
+          // is untouched — and the reference-preset validation runs
+          // already solve graded. Without it the airgap example's
+          // tensor floor is 530,334 tets at its 40 mm suggested mesh;
+          // graded it is 475,068.
+          mesh_air_grading: options.mesh_air_grading ?? true,
           model_ir: modelIR as ModelIR,
         },
         (progress) => {
@@ -349,6 +365,7 @@ export const useDslStore = create<DslState>((set, get) => ({
         femResult: result,
         femError: null,
         femProgress: null,
+        femStartedAt: null,
         ...(result.gain_data?.patterns?.length
           ? { lastPatternEngine: "fem" as const }
           : {}),
@@ -361,6 +378,7 @@ export const useDslStore = create<DslState>((set, get) => ({
           femResult: error.partialResult,
           femError: error.message,
           femProgress: null,
+          femStartedAt: null,
         });
         return;
       }
@@ -368,12 +386,13 @@ export const useDslStore = create<DslState>((set, get) => ({
         femStatus: "error",
         femError: error instanceof Error ? error.message : String(error),
         femProgress: null,
+        femStartedAt: null,
       });
     }
   },
   cancelFEM: () => {
     cancelBrowserFEM();
-    set({ femStatus: "cancelled", femError: "FEM run cancelled", femProgress: null });
+    set({ femStatus: "cancelled", femError: "FEM run cancelled", femProgress: null, femStartedAt: null });
   },
   runFDTD: async (options) => {
     const state = get();

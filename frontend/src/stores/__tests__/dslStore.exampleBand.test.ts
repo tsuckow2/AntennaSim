@@ -14,6 +14,7 @@ vi.mock("../../dsl/run-in-worker", () => ({
 }));
 
 import { EXAMPLE_SCRIPTS } from "../../data/exampleScripts";
+import { runBrowserFEM } from "../../engine/wasm";
 import {
   DEFAULT_FDTD_CONTROLS,
   DEFAULT_FEM_SWEEP,
@@ -24,8 +25,10 @@ const snyder = EXAMPLE_SCRIPTS.find((e) => e.id === "snyder_coax")!;
 const patch908 = EXAMPLE_SCRIPTS.find(
   (e) => e.id === "patch_908_directional",
 )!;
+const airgap = EXAMPLE_SCRIPTS.find((e) => e.id === "patch_9185_airgap")!;
 
 beforeEach(() => {
+  vi.clearAllMocks();
   useDslStore.setState({
     script: patch908.source,
     femSweep: { ...DEFAULT_FEM_SWEEP },
@@ -86,6 +89,55 @@ describe("example band in dslStore", () => {
     const s = useDslStore.getState();
     expect(s.femSweep.start).toBe(880);
     expect(s.femSweep.stop).toBe(936);
+  });
+
+  it("loading the airgap example applies its 40 mm FEM mesh; other examples reset to the default", () => {
+    // At the 15 mm default the airgap mesh (911,214 tets) is
+    // preflight-rejected on desktop; its suggested 40 mm mesh is
+    // admitted (475,068 graded tets). The mesh belongs to the
+    // example like the band, so loading another example must not
+    // inherit the coarse 40 mm.
+    useDslStore.getState().loadExample(airgap);
+    let s = useDslStore.getState();
+    expect(s.femSweep.start).toBe(850);
+    expect(s.femSweep.stop).toBe(990);
+    expect(s.femSweep.mesh).toBe(0.04);
+
+    useDslStore.getState().loadExample(patch908);
+    s = useDslStore.getState();
+    expect(s.femSweep.mesh).toBe(DEFAULT_FEM_SWEEP.mesh);
+  });
+
+  it("manual FEM mesh edits persist across script edits to custom", () => {
+    useDslStore.getState().loadExample(airgap);
+    useDslStore.getState().setFemSweep({ mesh: 0.03 });
+    useDslStore.getState().setScript(`${airgap.source}\n// tweak`);
+    expect(useDslStore.getState().femSweep.mesh).toBe(0.03);
+  });
+
+  it("runFEM enables air grading by default and respects an explicit opt-out", async () => {
+    const mockRun = vi.mocked(runBrowserFEM);
+    mockRun.mockResolvedValue({ gain_data: undefined } as never);
+    useDslStore.setState({
+      result: { ir: { version: 1 } } as never,
+      femStatus: "idle",
+      femError: null,
+    });
+    const options = {
+      start_mhz: 850,
+      stop_mhz: 990,
+      steps: 1,
+      mesh_size_m: 0.04,
+      reference_impedance_ohms: 50,
+    };
+    await useDslStore.getState().runFEM(options);
+    expect(mockRun).toHaveBeenCalledTimes(1);
+    expect(mockRun.mock.calls[0]![0].mesh_air_grading).toBe(true);
+    // Elapsed-timer start is cleared once the run finishes.
+    expect(useDslStore.getState().femStartedAt).toBeNull();
+
+    await useDslStore.getState().runFEM({ ...options, mesh_air_grading: false });
+    expect(mockRun.mock.calls[1]![0].mesh_air_grading).toBe(false);
   });
 
   it("FDTD control edits are shared store state, not per-instance", () => {

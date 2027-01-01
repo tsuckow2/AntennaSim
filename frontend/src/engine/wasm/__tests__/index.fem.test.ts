@@ -136,25 +136,62 @@ describe("WasmEngine FEM cancellation/timeout coordinator", () => {
     await expect(second).resolves.toEqual(okResult);
   });
 
-  it("marks pending requests as timeout and recreates worker", async () => {
+  it("marks pending requests as timeout after 60 minutes and recreates worker", async () => {
     vi.useFakeTimers();
-    const { WasmEngine } = await import("../index");
+    const { WasmEngine, FEM_POINT_TIMEOUT_MS } = await import("../index");
     const { FEMRunAbortedError } = await import("../../fem");
+    expect(FEM_POINT_TIMEOUT_MS).toBe(60 * 60 * 1000);
     const engine = new WasmEngine();
     const promise = engine.simulateFEM!(request);
     void promise.catch(() => undefined);
 
+    // The old 15-minute allowance killed legitimately long points on
+    // large meshes (2027-01-01 airgap run); still alive at 15 minutes.
     await vi.advanceTimersByTimeAsync(15 * 60 * 1000 + 1);
+    let settled = false;
+    void promise.then(
+      () => { settled = true; },
+      () => { settled = true; },
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(FEM_POINT_TIMEOUT_MS - 15 * 60 * 1000);
     await expect(promise).rejects.toBeInstanceOf(FEMRunAbortedError);
+    const aborted = await promise.catch((error) => error as InstanceType<typeof FEMRunAbortedError>);
+    if (!(aborted instanceof FEMRunAbortedError)) throw new Error("expected FEMRunAbortedError");
+    expect(aborted.kind).toBe("timeout");
+    expect(aborted.message).toContain("timed out after 60 minutes without progress");
+    expect(aborted.message).toContain("no progress was reported");
     expect(MockWorker.instances[0]!.terminated).toBe(true);
     expect(MockWorker.instances.length).toBe(2);
+  });
+
+  it("timeout message carries the last progress stage, point, and tet count", async () => {
+    vi.useFakeTimers();
+    const { runBrowserFEM, FEM_POINT_TIMEOUT_MS } = await import("../index");
+    const { FEMRunAbortedError } = await import("../../fem");
+    const promise = runBrowserFEM(request);
+    void promise.catch(() => undefined);
+    const worker = MockWorker.instances[0]!;
+    const msg = worker.lastPosted as FEMWorkerMessage;
+    worker.emitMessage({
+      type: "progress", id: msg.id, generation: msg.generation,
+      point_index: 0, points_total: 1, stage: "solving", tet_count: 475_068,
+    });
+
+    await vi.advanceTimersByTimeAsync(FEM_POINT_TIMEOUT_MS + 1);
+    const aborted = await promise.catch((error) => error as InstanceType<typeof FEMRunAbortedError>);
+    if (!(aborted instanceof FEMRunAbortedError)) throw new Error("expected FEMRunAbortedError");
+    expect(aborted.kind).toBe("timeout");
+    expect(aborted.message).toContain("last stage: solving point 1 of 1, 475,068 tets");
   });
 
   it("resets the watchdog on worker progress messages", async () => {
     vi.useFakeTimers();
     const { runBrowserFEM } = await import("../index");
     const { FEMRunAbortedError } = await import("../../fem");
-    const seen: Array<{ pointIndex: number; pointsTotal: number; stage: string }> = [];
+    const seen: Array<{ pointIndex: number; pointsTotal: number; stage: string; tetCount?: number }> = [];
     const promise = runBrowserFEM(request, (progress) => {
       seen.push(progress);
     });
@@ -162,12 +199,13 @@ describe("WasmEngine FEM cancellation/timeout coordinator", () => {
     const worker = MockWorker.instances[0]!;
     const msg = worker.lastPosted as FEMWorkerMessage;
 
-    // Progress just before the watchdog would fire keeps the run alive.
-    await vi.advanceTimersByTimeAsync(15 * 60 * 1000 - 1000);
-    worker.emitMessage({ type: "progress", id: msg.id, generation: msg.generation, point_index: 1, points_total: 5, stage: "solving" });
-    expect(seen).toEqual([{ pointIndex: 1, pointsTotal: 5, stage: "solving" }]);
-    await vi.advanceTimersByTimeAsync(15 * 60 * 1000 - 1000);
-    // Still alive: only ~15min-2s elapsed since the last progress message.
+    // Progress just before the watchdog would fire keeps the run alive,
+    // and the worker's tet estimate rides through to the UI callback.
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000 - 1000);
+    worker.emitMessage({ type: "progress", id: msg.id, generation: msg.generation, point_index: 1, points_total: 5, stage: "solving", tet_count: 475_068 });
+    expect(seen).toEqual([{ pointIndex: 1, pointsTotal: 5, stage: "solving", tetCount: 475_068 }]);
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000 - 1000);
+    // Still alive: only ~60min-2s elapsed since the last progress message.
     let settled = false;
     void promise.then(
       () => { settled = true; },

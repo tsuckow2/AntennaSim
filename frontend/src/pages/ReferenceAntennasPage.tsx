@@ -25,6 +25,7 @@ import type { ModelIR } from "../dsl/model-ir";
 import { cancelBrowserFEM, runBrowserFEM } from "../engine/wasm";
 import type { FEMProgressInfo } from "../engine/wasm";
 import { FEMRunAbortedError, validateFEMSweep } from "../engine/fem";
+import { formatFEMProgressDetail } from "../engine/fem-progress";
 import {
   REFERENCE_ANTENNAS,
   type ReferenceAntenna,
@@ -42,7 +43,7 @@ import {
 
 type CardRun =
   | { status: "idle" }
-  | { status: "running"; progress: FEMProgressInfo | null }
+  | { status: "running"; progress: FEMProgressInfo | null; startedAtMs: number }
   | {
       status: "done";
       measured: MeasuredValues;
@@ -111,11 +112,23 @@ function verdictChip(verdict: OverallVerdict): { label: string; className: strin
   return { label: "Fail", className: "text-bad" };
 }
 
-function progressText(progress: FEMProgressInfo | null): string {
-  if (!progress) return "Starting…";
-  if (progress.stage === "meshing") return "Meshing…";
-  if (progress.stage === "loading-native") return "Loading solver…";
-  return `Solving point ${progress.pointIndex + 1} of ${progress.pointsTotal}…`;
+/**
+ * Running label with a ticking elapsed timer. One frequency point is
+ * one blocking WASM call, so worker progress can be silent for tens
+ * of minutes on a large mesh; the main-thread interval keeps the
+ * label (stage, point, tet count, elapsed) visibly alive.
+ */
+function RunningLabel({ progress, startedAtMs }: { progress: FEMProgressInfo | null; startedAtMs: number }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [startedAtMs]);
+  return (
+    <span className="text-sm text-text-secondary">
+      FEM run in progress — {formatFEMProgressDetail(progress, now - startedAtMs)}…
+    </span>
+  );
 }
 
 export function ReferenceAntennasPage() {
@@ -250,7 +263,7 @@ export function ReferenceAntennasPage() {
         }));
         return;
       }
-      setRunById((prev) => ({ ...prev, [entry.id]: { status: "running", progress: null } }));
+      setRunById((prev) => ({ ...prev, [entry.id]: { status: "running", progress: null, startedAtMs: Date.now() } }));
       // Keep the screen on while solving (best-effort): a screen-off
       // browser close killed a phone run mid-sweep on 2026-12-26.
       const wakeLock = acquireScreenWakeLock();
@@ -271,7 +284,7 @@ export function ReferenceAntennasPage() {
             setRunById((prev) => {
               const current = prev[entry.id];
               if (current?.status !== "running") return prev;
-              return { ...prev, [entry.id]: { status: "running", progress } };
+              return { ...prev, [entry.id]: { ...current, progress } };
             });
           },
         );
@@ -559,9 +572,7 @@ export function ReferenceAntennasPage() {
                         Run
                       </button>
                       {run.status === "running" && (
-                        <span className="text-sm text-text-secondary">
-                          {progressText(run.progress)}
-                        </span>
+                        <RunningLabel progress={run.progress} startedAtMs={run.startedAtMs} />
                       )}
                       {run.status === "error" && (
                         <span className="text-sm text-bad">{run.message}</span>

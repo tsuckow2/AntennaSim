@@ -1,23 +1,36 @@
+import { useEffect, useState } from "react";
 import { ImpedanceChart } from "../results/ImpedanceChart";
 import { SWRChart } from "../results/SWRChart";
 import { SmithChart } from "../results/SmithChart";
 import { useDslStore } from "../../stores/dslStore";
 import { getFEMGainAvailabilityMessage, getRenderableFEMGainPoints, toNECFrequencyResults } from "../../engine/fem";
+import { formatFEMProgressDetail } from "../../engine/fem-progress";
 
 export function FEMResultsPanel() {
   const fem = useDslStore((state) => state.femResult);
   const femStatus = useDslStore((state) => state.femStatus);
   const femError = useDslStore((state) => state.femError);
   const femProgress = useDslStore((state) => state.femProgress);
+  const femStartedAt = useDslStore((state) => state.femStartedAt);
+  // Ticking elapsed timer: one frequency point is one blocking WASM
+  // call in the worker, so no progress arrives for its whole duration
+  // (tens of minutes on a large mesh). The main-thread interval keeps
+  // the label visibly alive; stage/point/tet count come from the last
+  // worker progress update.
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (femStatus !== "running") return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [femStatus, femStartedAt]);
   if (femStatus === "idle" && !fem) return null;
   if (femStatus === "running") {
-    const detail =
-      femProgress && femProgress.pointsTotal > 0 && femProgress.pointIndex > 0
-        ? ` — point ${femProgress.pointIndex} of ${femProgress.pointsTotal}`
-        : femProgress?.stage === "meshing"
-          ? " — meshing"
-          : "";
-    return <div className="p-3 text-xs text-text-secondary">FEM run in progress{detail}...</div>;
+    const elapsedMs = femStartedAt !== null ? now - femStartedAt : undefined;
+    return (
+      <div className="p-3 text-xs text-text-secondary">
+        FEM run in progress — {formatFEMProgressDetail(femProgress, elapsedMs)}…
+      </div>
+    );
   }
   if (femStatus === "error" && !fem) return <div className="p-3 text-xs text-swr-bad">FEM run failed: {femError}</div>;
   if (!fem) return null;

@@ -26,6 +26,13 @@ export interface ExampleScript {
   source: string;
   /** Suggested sweep band in MHz, applied on load. */
   bandMhz: { start: number; stop: number };
+  /**
+   * Suggested FEM mesh size in metres, applied on load like the band.
+   * Absent = the store default (15 mm). Set it when the default mesh
+   * would be rejected by the browser preflight for this model, so the
+   * example's first Run FEM is admitted instead of failing outright.
+   */
+  femMeshM?: number;
 }
 
 export const EXAMPLE_SCRIPTS: ExampleScript[] = [
@@ -52,6 +59,12 @@ export const EXAMPLE_SCRIPTS: ExampleScript[] = [
     label: "918.5 MHz patch — air-gapped carrier",
     source: PATCH9185_AIRGAP_SRC,
     bandMhz: { start: 850, stop: 990 },
+    // 93 entities (scored trim tabs + bridges) put a ~530k-tet floor
+    // under the tensor mesh however coarse the mesh size: 911,214 tets
+    // at the 15 mm default (preflight-rejected on desktop, 600k cap),
+    // 530,334 at 40 mm, 475,068 with the air grading parametric runs
+    // now enable — admitted, though a point may take tens of minutes.
+    femMeshM: 0.04,
   },
   {
     id: "snyder_coax",

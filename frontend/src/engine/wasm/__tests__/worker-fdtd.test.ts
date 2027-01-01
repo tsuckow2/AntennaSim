@@ -7,6 +7,7 @@ import {
 } from "../../fdtd";
 import type { FDTDExports, FDTDWorkerMessage, FDTDWorkerResponse } from "../worker-fdtd";
 import { makeDescriptor, makeFakeGpu } from "./fdtd-gpu-fake";
+import { detectDevice, memoryBudgets } from "../../device";
 
 /**
  * Fake fdtd_solver.wasm exports: a bump allocator over a real
@@ -162,7 +163,11 @@ describe("worker-fdtd session driving (fake module)", () => {
       progress.push([done, total, stage]);
     }, 2000);
 
-    expect(seenRequests).toEqual([request]);
+    // The worker fills in the device-aware cell cap (caps commit)
+    // when the request does not carry one.
+    expect(seenRequests).toEqual([
+      { ...request, max_cells: memoryBudgets(detectDevice()).fdtdMaxCells },
+    ]);
     expect(progress).toEqual([
       [0, 5000, "solving"],
       [2000, 5000, "solving"],

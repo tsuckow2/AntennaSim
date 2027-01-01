@@ -10,30 +10,37 @@ import {
 // solver mid-solve with a bare `unreachable`, mislabelled as the meshing
 // stage. Preflight must reject it up front with the tet count, and a trap
 // that still happens must map to a human out-of-memory message.
+const MOBILE = { hardwareConcurrency: 8, mobile: true };
+const DESKTOP = { hardwareConcurrency: 16, deviceMemoryGiB: 8, mobile: false };
 describe("FEM browser tet budget preflight", () => {
-  it("budgets the threaded build below the classic build", () => {
-    expect(browserTetBudget(8)).toBe(250_000);
-    expect(browserTetBudget(1)).toBe(500_000);
+  it("budgets the threaded build below the classic build (mobile caps)", () => {
+    expect(browserTetBudget(8, MOBILE)).toBe(250_000);
+    expect(browserTetBudget(1, MOBILE)).toBe(500_000);
+  });
+  it("raises caps on desktop", () => {
+    expect(browserTetBudget(16, DESKTOP)).toBe(600_000);
+    expect(browserTetBudget(1, DESKTOP)).toBe(700_000);
+    expect(preflightTetCount(351_726, 16, DESKTOP)).toBeNull();
   });
 
   it("accepts browser-sized Quick meshes", () => {
     // Snyder Quick after grading: 194,580 tets.
-    expect(preflightTetCount(194_580, 8)).toBeNull();
-    expect(preflightTetCount(250_000, 8)).toBeNull();
+    expect(preflightTetCount(194_580, 8, MOBILE)).toBeNull();
+    expect(preflightTetCount(250_000, 8, MOBILE)).toBeNull();
   });
 
   it("rejects the old Snyder Quick mesh with count, budget, and remedy", () => {
-    const message = preflightTetCount(1_123_584, 8);
+    const message = preflightTetCount(1_123_584, 8, MOBILE);
     expect(message).toContain("1,123,584");
     expect(message).toContain("250,000");
     expect(message).toContain("coarser mesh");
   });
 
   it("rejects Fine presets on the threaded build", () => {
-    expect(preflightTetCount(6_491_856, 8)).not.toBeNull();
-    expect(preflightTetCount(351_726, 8)).not.toBeNull();
+    expect(preflightTetCount(6_491_856, 8, MOBILE)).not.toBeNull();
+    expect(preflightTetCount(351_726, 8, MOBILE)).not.toBeNull();
     // The classic build's larger budget admits the dipole Fine mesh.
-    expect(preflightTetCount(351_726, 1)).toBeNull();
+    expect(preflightTetCount(351_726, 1, MOBILE)).toBeNull();
   });
 });
 

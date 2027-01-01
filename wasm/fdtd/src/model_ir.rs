@@ -220,6 +220,7 @@ pub fn derive(
     f_centre_hz: f64,
     f_stop_hz: f64,
     cfl: f64,
+    max_cells: Option<u64>,
 ) -> Result<Derived, String> {
     // --- materials ---
     if model.materials.is_empty() {
@@ -759,10 +760,11 @@ pub fn derive(
     let (zb, dzc) = axes.remove(0);
     let (nx, ny, nz) = (dxc.len(), dyc.len(), dzc.len());
     let cells = nx as u64 * ny as u64 * nz as u64;
-    if cells > MAX_CELLS {
+    let cap = max_cells.unwrap_or(MAX_CELLS);
+    if cells > cap {
         return Err(format!(
             "model_ir: derived grid {nx}×{ny}×{nz} = {cells} cells exceeds the \
-             {MAX_CELLS}-cell cap — increase cell_size_m (currently {:.3} mm fine)",
+             {cap}-cell cap — increase cell_size_m (currently {:.3} mm fine)",
             d_xy * 1e3
         ));
     }
@@ -1193,7 +1195,7 @@ mod tests {
 
     #[test]
     fn derive_snyder_coax() {
-        let d = derive(&snyder_model(), None, None, 2.4e9, 2.55e9, 0.2).expect("derive");
+        let d = derive(&snyder_model(), None, None, 2.4e9, 2.55e9, 0.2, None).expect("derive");
         let (nx, ny, nz) = (d.grid.nx, d.grid.ny, d.grid.nz);
         println!("snyder derived grid {nx}x{ny}x{nz} dt {:.4e}", d.dt);
         assert!(nx > 100 && ny > 100 && nz > 20);
@@ -1212,31 +1214,31 @@ mod tests {
         assert!(cb_min < d.dt / 8.854_187_817e-12, "dielectric present");
         let mut m = snyder_model();
         m.materials[1].mu_r = 2.0;
-        assert!(derive(&m, None, None, 2.4e9, 2.55e9, 0.2)
+        assert!(derive(&m, None, None, 2.4e9, 2.55e9, 0.2, None)
             .err()
             .unwrap()
             .contains("mu0-only"));
         // unknown material
         let mut m = snyder_model();
         m.entities[0].material = "nope".into();
-        assert!(derive(&m, None, None, 2.4e9, 2.55e9, 0.2).is_err());
+        assert!(derive(&m, None, None, 2.4e9, 2.55e9, 0.2, None).is_err());
         // two ports
         let mut m = snyder_model();
         m.ports.push(m.ports[0].clone());
         m.ports[1].id = "feed2".into();
-        assert!(derive(&m, None, None, 2.4e9, 2.55e9, 0.2)
+        assert!(derive(&m, None, None, 2.4e9, 2.55e9, 0.2, None)
             .err()
             .unwrap()
             .contains("single port"));
         // non-axis-aligned sheet
         let mut m = snyder_model();
         m.entities[2].normal = Some([0.7071, 0.0, 0.7071]);
-        assert!(derive(&m, None, None, 2.4e9, 2.55e9, 0.2)
+        assert!(derive(&m, None, None, 2.4e9, 2.55e9, 0.2, None)
             .err()
             .unwrap()
             .contains("axis-aligned"));
         // port_id mismatch
-        assert!(derive(&snyder_model(), Some("other"), None, 2.4e9, 2.55e9, 0.2).is_err());
+        assert!(derive(&snyder_model(), Some("other"), None, 2.4e9, 2.55e9, 0.2, None).is_err());
     }
 
     #[test]
@@ -1246,7 +1248,7 @@ mod tests {
         // 4,328,064 cells at 0.394 mm xy and resonated 2295 MHz in
         // the browser; thick/6 + sheet/60 must derive materially
         // finer while staying well under the 16M-cell cap.
-        let d = derive(&snyder_model(), None, None, 1.8e9, 3.0e9, 0.2).expect("derive");
+        let d = derive(&snyder_model(), None, None, 1.8e9, 3.0e9, 0.2, None).expect("derive");
         let cells = d.grid.nx as u64 * d.grid.ny as u64 * d.grid.nz as u64;
         println!(
             "snyder auto grid {}x{}x{} = {cells} cells dt {:.4e}",
@@ -1259,7 +1261,7 @@ mod tests {
     #[test]
     fn derive_snyder_sheets_on_centres_pin_scaled_harmonic_eps() {
         // Builder band derivation (fine auto cell).
-        let d = derive(&snyder_model(), None, None, 1.8e9, 3.0e9, 0.2).expect("derive");
+        let d = derive(&snyder_model(), None, None, 1.8e9, 3.0e9, 0.2, None).expect("derive");
         // Ground (z=0) and patch (z=1.575mm) on Ex/Ey centres.
         for target in [0.0f32, 0.001575] {
             let err = (0..d.grid.nz)
@@ -1353,17 +1355,23 @@ mod tests {
     fn derive_lumped_vertical_and_reject_horizontal() {
         // Horizontal dipole gap port: rejected loudly.
         let m = lumped_model([-0.001, 0.0, 0.0], [0.001, 0.0, 0.0]);
-        let err = derive(&m, None, None, 1.0e9, 1.1e9, 0.2).err().unwrap();
+        let err = derive(&m, None, None, 1.0e9, 1.1e9, 0.2, None).err().unwrap();
         assert!(err.contains("not vertical"), "{err}");
         // Vertical port between the arms' height: span >= 1, rs = 73.
         let m = lumped_model([0.0, 0.0, 0.001], [0.0, 0.0, -0.001]);
-        let d = derive(&m, None, Some(0.001), 1.0e9, 1.1e9, 0.2).expect("derive");
+        let d = derive(&m, None, Some(0.001), 1.0e9, 1.1e9, 0.2, None).expect("derive");
         assert_eq!(d.rs, 73.0);
         assert!(d.port_span >= 1);
         // Oversized grid rejected with the cap message.
-        let err = derive(&m, None, Some(1e-5), 1.0e9, 1.1e9, 0.2)
+        let err = derive(&m, None, Some(1e-5), 1.0e9, 1.1e9, 0.2, None)
             .err()
             .unwrap();
         assert!(err.contains("cap"), "{err}");
+        // A raised host cap admits a grid the default rejects.
+        let err = derive(&m, None, Some(0.0002), 1.0e9, 1.1e9, 0.2, Some(1_000))
+            .err()
+            .unwrap();
+        assert!(err.contains("1000-cell cap"), "{err}");
+        assert!(derive(&m, None, Some(0.0002), 1.0e9, 1.1e9, 0.2, Some(64_000_000)).is_ok());
     }
 }

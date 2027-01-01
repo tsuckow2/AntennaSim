@@ -24,7 +24,7 @@ export interface HcurlSolverModule {
 /** Minimal typings for the wasm-pack `--target web` glue (public/wasm/hcurl_solver_mt.js). */
 export interface HcurlMtPackage {
   /** wasm-bindgen init; pass the .wasm URL explicitly (the glue file is renamed on publish). */
-  default: (wasmUrl: string) => Promise<unknown>;
+  default: (input: string | { module_or_path: string; memory?: WebAssembly.Memory }) => Promise<unknown>;
   /** wasm-bindgen-rayon pool init; must resolve before the first solvePoint call. */
   initThreadPool: (threadCount: number) => Promise<unknown>;
   hcurlSolvePoint: (requestBytes: Uint8Array) => Uint8Array;

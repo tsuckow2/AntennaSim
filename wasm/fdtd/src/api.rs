@@ -112,6 +112,10 @@ pub struct Request {
     /// auto-derive from wavelength/geometry.
     #[serde(default)]
     pub cell_size_m: Option<f64>,
+    /// Derived-grid cell cap (device-aware, set by the host);
+    /// omitted = 16M default in model_ir.
+    #[serde(default)]
+    pub max_cells: Option<u64>,
     /// Far-field (NTFF) pattern request; omitted = no pattern.
     #[serde(default)]
     pub far_field: Option<FarFieldRequest>,
@@ -286,6 +290,7 @@ impl Session {
                 f_centre_mhz * 1e6,
                 req.f_stop_mhz * 1e6,
                 cfl,
+                req.max_cells,
             )?;
             (d.grid, d.mat, d.feed, d.port_span, d.rs, d.dt)
         } else {
@@ -1405,6 +1410,7 @@ mod tests {
             model_ir: None,
             port_id: None,
             cell_size_m: None,
+            max_cells: None,
             f_start_mhz: 1800.0,
             f_stop_mhz: 3000.0,
             n_freq: 13,
@@ -1813,6 +1819,7 @@ mod tests {
             model_ir: None,
             port_id: None,
             cell_size_m: None,
+            max_cells: None,
             f_start_mhz: 2000.0,
             f_stop_mhz: 2800.0,
             n_freq: 5,

@@ -15,12 +15,13 @@ import { useMemo } from "react";
 import { Canvas } from "@react-three/fiber";
 import { OrbitControls } from "@react-three/drei";
 import { Quaternion, Vector3 } from "three";
-import type { ModelIR, Material, Vec3 } from "../../dsl/model-ir";
+import type { ModelIR, Vec3 } from "../../dsl/model-ir";
 import { resolveCoaxPort } from "../../dsl/model-ir";
 import type { PatternData } from "../../api/nec";
 import { RadiationPattern3D } from "../three/RadiationPattern3D";
 import { PatternColorScale } from "../ui/ColorScale";
 import { useUIStore } from "../../stores/uiStore";
+import { getMaterialStyle } from "./materialStyle";
 
 // ---------------------------------------------------------------------------
 // Coordinate helpers
@@ -32,42 +33,6 @@ function irToThree(v: Vec3): Vec3 {
 
 function irSizeToThree(s: Vec3): Vec3 {
   return [s[0], s[2], s[1]]; // sizes are always positive — no sign flip needed
-}
-
-// ---------------------------------------------------------------------------
-// Material colours
-// ---------------------------------------------------------------------------
-
-const COPPER_COLOR = "#B87333";
-const CONDUCTOR_COLORS: Record<string, string> = {
-  copper: COPPER_COLOR,
-  gold: "#FFD700",
-  silver: "#C0C0C0",
-  aluminum: "#A8A9AD",
-};
-const DIELECTRIC_PALETTE = ["#4A90D9", "#7BC47E", "#E8A838", "#C46EB0", "#46C6C6"];
-
-function getMaterialStyle(mat: Material): { color: string; opacity: number; wireframe: boolean } {
-  const lower = mat.name.toLowerCase();
-
-  // Conductors (very high conductivity)
-  if (mat.conductivity_s_m !== undefined && mat.conductivity_s_m > 1e4) {
-    for (const [k, c] of Object.entries(CONDUCTOR_COLORS)) {
-      if (lower.includes(k)) return { color: c, opacity: 0.92, wireframe: false };
-    }
-    return { color: COPPER_COLOR, opacity: 0.92, wireframe: false };
-  }
-
-  // Near-vacuum / air
-  if (mat.epsilon_r < 1.05 && !mat.conductivity_s_m) {
-    return { color: "#8888AA", opacity: 0.06, wireframe: false };
-  }
-
-  // Dielectrics — cycle palette by name hash
-  let hash = 0;
-  for (const c of mat.name) hash = (hash * 31 + c.charCodeAt(0)) & 0xffffff;
-  const color = DIELECTRIC_PALETTE[hash % DIELECTRIC_PALETTE.length]!;
-  return { color, opacity: 0.45, wireframe: false };
 }
 
 // ---------------------------------------------------------------------------
@@ -324,6 +289,20 @@ export function ModelIRPreview({ ir, pattern }: ModelIRPreviewProps) {
       {pattern && (
         <div className="absolute bottom-2 right-2 z-10">
           <PatternColorScale pattern={pattern} />
+        </div>
+      )}
+
+      {ir && ir.materials.length > 0 && (
+        <div className="absolute bottom-2 left-2 z-10 flex flex-col gap-0.5 rounded bg-surface/80 px-2 py-1.5 pointer-events-none">
+          {ir.materials.map((m) => (
+            <span key={m.name} className="flex items-center gap-1.5 text-[10px] leading-none text-text-secondary">
+              <span
+                className="inline-block h-2 w-2 rounded-sm"
+                style={{ backgroundColor: getMaterialStyle(m).color }}
+              />
+              {m.name}
+            </span>
+          ))}
         </div>
       )}
 

@@ -31,6 +31,7 @@ import {
   type FDTDSimulationRequest,
   type FDTDSimulationResult,
 } from "../engine/fdtd";
+import { appendSnapshot } from "../components/results/fdtd-panel-state";
 import type { ModelIR } from "../dsl/model-ir";
 import type { ExampleScript } from "../data/exampleScripts";
 import PATCH_SRC from "../dsl/examples/patch_908_directional.js?raw";
@@ -142,6 +143,8 @@ interface DslState {
    * (labelled provisional) after cancel/error; cleared by a new run
    * and superseded by the final result on success. */
   fdtdProvisional: FDTDSimulationResult | null;
+  /** Earlier provisional snapshots, for convergence deltas. */
+  fdtdProvisionalHistory: FDTDSimulationResult[];
   fdtdRequestToken: number;
   /** Fallback/budget notice for the current/last run, when labelled. */
   fdtdNotice: string | null;
@@ -204,6 +207,7 @@ export const useDslStore = create<DslState>((set, get) => ({
   fdtdError: null,
   fdtdProgress: null,
   fdtdProvisional: null,
+  fdtdProvisionalHistory: [],
   fdtdRequestToken: 0,
   fdtdNotice: null,
   fdtdErrorStage: null,
@@ -257,7 +261,11 @@ export const useDslStore = create<DslState>((set, get) => ({
         mesh: example.femMeshM ?? DEFAULT_FEM_SWEEP.mesh,
         portId: "",
       },
-      fdtdControls: { ...s.fdtdControls, portId: "" },
+      fdtdControls: {
+        ...s.fdtdControls,
+        steps: example.fdtdSteps ?? DEFAULT_FDTD_CONTROLS.steps,
+        portId: "",
+      },
     }));
   },
 
@@ -433,6 +441,7 @@ export const useDslStore = create<DslState>((set, get) => ({
       fdtdError: null,
       fdtdProgress: null,
       fdtdProvisional: null,
+      fdtdProvisionalHistory: [],
       fdtdRequestToken: token,
       fdtdNotice: null,
       fdtdErrorStage: null,
@@ -450,7 +459,14 @@ export const useDslStore = create<DslState>((set, get) => ({
           // Snapshots are throttled by the worker; most progress
           // updates carry none and keep the last provisional visible.
           ...(progress.provisional
-            ? { fdtdProvisional: progress.provisional }
+            ? {
+                fdtdProvisional: progress.provisional,
+                fdtdProvisionalHistory:
+                  appendSnapshot(
+                    get().fdtdProvisionalHistory,
+                    progress.provisional,
+                  ) ?? [],
+              }
             : {}),
           ...(progress.notice ? { fdtdNotice: progress.notice } : {}),
         });

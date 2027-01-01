@@ -33,6 +33,14 @@ export interface ExampleScript {
    * example's first Run FEM is admitted instead of failing outright.
    */
   femMeshM?: number;
+  /**
+   * Suggested FDTD step count, applied on load like the band.
+   * Absent = the store default (100k). Set it when the model's
+   * graded dz makes dt so small that 100k steps is too short a
+   * physical record for the ringdown to decay (live R/SWR then
+   * move wildly and never converge within the run).
+   */
+  fdtdSteps?: number;
 }
 
 export const EXAMPLE_SCRIPTS: ExampleScript[] = [
@@ -65,6 +73,12 @@ export const EXAMPLE_SCRIPTS: ExampleScript[] = [
     // 530,334 at 40 mm, 475,068 with the air grading parametric runs
     // now enable — admitted, though a point may take tens of minutes.
     femMeshM: 0.04,
+    // Carrier/ground boards are 1.6 mm, so graded dz = 1.6/16 =
+    // 0.1 mm sets dt ≈ 0.33 ps: the 100k-step default is only a
+    // ~33 ns record against a ~12 ns ringdown amplitude tau
+    // (Q≈35 at 918.5 MHz), ending at tail ~0.06 — R/SWR still
+    // moving wildly at 100%. 250k steps ≈ 83 ns ≈ 7 tau.
+    fdtdSteps: 250000,
   },
   {
     id: "snyder_coax",

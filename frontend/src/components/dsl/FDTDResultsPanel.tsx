@@ -45,6 +45,7 @@ export function FDTDResultsPanel() {
   const fdtdError = useDslStore((state) => state.fdtdError);
   const fdtdProgress = useDslStore((state) => state.fdtdProgress);
   const fdtdProvisional = useDslStore((state) => state.fdtdProvisional);
+  const fdtdProvisionalHistory = useDslStore((state) => state.fdtdProvisionalHistory);
   const fdtdNotice = useDslStore((state) => state.fdtdNotice);
   const fdtdErrorStage = useDslStore((state) => state.fdtdErrorStage);
   const fdtdRetryOnCpu = useDslStore((state) => state.fdtdRetryOnCpu);
@@ -137,6 +138,7 @@ export function FDTDResultsPanel() {
           result={provisional}
           stepsTotal={fdtdProgress?.stepsTotal ?? null}
           cancelled={fdtdStatus === "cancelled"}
+          history={fdtdProvisionalHistory}
         />
       ) : (
         <ResultSummary result={display} final heading="Measured (this run)" detail="" />

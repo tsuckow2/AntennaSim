@@ -2,8 +2,11 @@ import { describe, expect, it } from "vitest";
 
 import type { FDTDSimulationResult } from "../../../engine/fdtd";
 import {
+  appendSnapshot,
   applyFdtdProgress,
   cancelFdtdRun,
+  convergenceInfo,
+  formatConvergence,
   failFdtdRun,
   finalResultWarning,
   provisionalGuidance,
@@ -74,6 +77,7 @@ describe("fdtd panel state (live provisional snapshots)", () => {
     expect(cancelled).toEqual({
       status: "cancelled",
       provisional: undefined,
+      provisionalHistory: undefined,
       progress: null,
       notice: undefined,
     });
@@ -90,6 +94,7 @@ describe("fdtd panel state (live provisional snapshots)", () => {
       status: "error",
       message: "device lost",
       provisional: snap,
+      provisionalHistory: undefined,
       notice: undefined,
     });
   });
@@ -116,7 +121,7 @@ describe("fdtd panel state (live provisional snapshots)", () => {
   });
 
   it("guidance follows the tail ratio and stays provisional", () => {
-    expect(provisionalGuidance(result(100, 0.2))).toContain("still settling");
+    expect(provisionalGuidance(result(100, 0.2))).toContain("NOT CONVERGED");
     expect(provisionalGuidance(result(100, 0.005))).toContain("approaching settled");
     expect(provisionalGuidance(result(100, 0.0001))).toContain("still provisional");
   });
@@ -163,5 +168,42 @@ describe("fdtd panel state (live provisional snapshots)", () => {
     expect(
       finalResultWarning({ ...withFf, tail_ratio: 0.002, resonant_frequency_mhz: 2400 }),
     ).toBeNull();
+  });
+});
+
+describe("convergence metrics", () => {
+  it("delta vs baseline ~10% back, record ns, steps-to-tail estimate", () => {
+    const base = { ...result(90000, 0.2), rin_ohms: 30, s11min_db: -8, resonant_frequency_mhz: 930, dt_s: 3.3e-13 };
+    const now = { ...result(100000, 0.1), rin_ohms: 38, s11min_db: -11, resonant_frequency_mhz: 924, dt_s: 3.3e-13 };
+    const info = convergenceInfo(now, [base], 100000);
+    expect(info.recordNs).toBeCloseTo(33, 0);
+    expect(info.intervalSteps).toBe(10000);
+    expect(info.deltaRinOhms).toBe(8);
+    expect(info.deltaS11MinDb).toBe(-3);
+    expect(info.deltaF0Mhz).toBe(-6);
+    // tail halved in 10k steps; 0.1 -> 1e-3 is log2(100) halvings.
+    expect(info.estStepsToTail1e3).toBeGreaterThan(60000);
+    expect(info.estStepsToTail1e3).toBeLessThan(70000);
+    const text = formatConvergence(now, [base], 100000);
+    expect(text).toContain("record 33.0 ns");
+    expect(text).toContain("ΔRin +8.0Ω");
+    expect(text).toContain("more steps to tail 1e-3");
+  });
+
+  it("no baseline yet: record length only, no invented delta", () => {
+    const now = result(5000, 0.5);
+    expect(convergenceInfo(now, [], 100000).intervalSteps).toBeNull();
+    expect(formatConvergence(now, [], 100000)).not.toContain("ΔRin");
+  });
+
+  it("appendSnapshot ignores non-advancing snapshots and decimates", () => {
+    let history = appendSnapshot(undefined, result(100));
+    history = appendSnapshot(history, result(100));
+    expect(history).toHaveLength(1);
+    for (let steps = 200; steps <= 20000; steps += 100) {
+      history = appendSnapshot(history, result(steps));
+    }
+    expect(history!.length).toBeLessThanOrEqual(80);
+    expect(history![history!.length - 1]!.steps).toBe(20000);
   });
 });

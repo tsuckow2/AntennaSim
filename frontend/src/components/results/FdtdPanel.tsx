@@ -35,6 +35,7 @@ import {
   cancelFdtdRun,
   failFdtdRun,
   finalResultWarning,
+  formatConvergence,
   provisionalGuidance,
   type FdtdPanelRun,
 } from "./fdtd-panel-state";
@@ -182,19 +183,24 @@ export function ProvisionalSummary({
   result,
   stepsTotal,
   cancelled,
+  history,
 }: {
   result: FDTDSimulationResult;
   stepsTotal: number | null;
   cancelled?: boolean;
+  /** Earlier snapshots for the convergence delta/estimate line. */
+  history?: FDTDSimulationResult[];
 }) {
   const ofTotal = stepsTotal ? ` of ${stepsTotal.toLocaleString()}` : "";
+  const convergence = formatConvergence(result, history, stepsTotal);
   return (
     <ResultSummary
       result={result}
       heading={cancelled ? "Provisional (cancelled)" : "Provisional (live)"}
       detail={
         `${fdtdEngineLabel(result.engine)} · ${result.steps.toLocaleString()}${ofTotal} steps · ` +
-        `tail ${result.tail_ratio.toExponential(2)} — ${provisionalGuidance(result)}`
+        `tail ${result.tail_ratio.toExponential(2)} — ${provisionalGuidance(result)}` +
+        (convergence ? ` · ${convergence}` : "")
       }
     />
   );
@@ -377,17 +383,19 @@ export function FdtdPanel() {
         <ProvisionalSummary
           result={run.provisional}
           stepsTotal={run.progress?.stepsTotal ?? null}
+          history={run.provisionalHistory}
         />
       )}
       {run.status === "cancelled" && run.provisional && (
         <ProvisionalSummary
           result={run.provisional}
           stepsTotal={run.progress?.stepsTotal ?? null}
+          history={run.provisionalHistory}
           cancelled
         />
       )}
       {run.status === "error" && run.provisional && (
-        <ProvisionalSummary result={run.provisional} stepsTotal={null} />
+        <ProvisionalSummary result={run.provisional} stepsTotal={null} history={run.provisionalHistory} />
       )}
 
       {run.status === "done" && run.result.fallback_notice && (

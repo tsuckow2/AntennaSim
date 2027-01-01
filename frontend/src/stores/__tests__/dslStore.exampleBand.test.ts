@@ -102,10 +102,13 @@ describe("example band in dslStore", () => {
     expect(s.femSweep.start).toBe(850);
     expect(s.femSweep.stop).toBe(990);
     expect(s.femSweep.mesh).toBe(0.04);
+    // 250k FDTD steps: dt≈0.33ps makes 100k only a ~33ns record.
+    expect(s.fdtdControls.steps).toBe(250000);
 
     useDslStore.getState().loadExample(patch908);
     s = useDslStore.getState();
     expect(s.femSweep.mesh).toBe(DEFAULT_FEM_SWEEP.mesh);
+    expect(s.fdtdControls.steps).toBe(DEFAULT_FDTD_CONTROLS.steps);
   });
 
   it("manual FEM mesh edits persist across script edits to custom", () => {

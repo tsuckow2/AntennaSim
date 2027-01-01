@@ -55,12 +55,13 @@ describe("EXAMPLE_SCRIPTS", () => {
     };
     const full = await positions(7);
     expect(full.tabs.length).toBe(7);
-    expect(full.bridgeCount).toBe(21);
+    // Default bridges: 10 x 2 mm per slot (FEM-transparent).
+    expect(full.bridgeCount).toBe(70);
     for (const strips of [0, 3]) {
       const cut = await positions(strips);
       // Same strips at exactly the same positions; only bridges go.
       expect(cut.tabs).toEqual(full.tabs);
-      expect(cut.bridgeCount).toBe(strips * 3);
+      expect(cut.bridgeCount).toBe(strips * 10);
     }
   });
 

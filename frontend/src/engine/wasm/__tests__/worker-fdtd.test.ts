@@ -103,6 +103,7 @@ function makeFakeExports(options: {
       calls.ntffImportCalls.push({ len, nSteps, acc });
       return 0;
     },
+    fdtd_session_grid_preview: () => 0,
     fdtd_session_result: (_handle, outPtr, outLenPtr) => {
       calls.resultCalls++;
       const result: FDTDSimulationResult = {

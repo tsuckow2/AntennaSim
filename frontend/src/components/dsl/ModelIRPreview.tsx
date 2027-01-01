@@ -11,10 +11,10 @@
  *   airbox/pml → wireframe bounding box
  */
 
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Canvas } from "@react-three/fiber";
 import { OrbitControls } from "@react-three/drei";
-import { Quaternion, Vector3 } from "three";
+import { BufferAttribute, BufferGeometry, Quaternion, Vector3 } from "three";
 import type { ModelIR, Vec3 } from "../../dsl/model-ir";
 import { resolveCoaxPort } from "../../dsl/model-ir";
 import type { PatternData } from "../../api/nec";
@@ -22,6 +22,13 @@ import { RadiationPattern3D } from "../three/RadiationPattern3D";
 import { PatternColorScale } from "../ui/ColorScale";
 import { useUIStore } from "../../stores/uiStore";
 import { getMaterialStyle } from "./materialStyle";
+import {
+  fdtdGridLinePositions,
+  tetEdgePositions,
+  type FDTDGridPreview,
+} from "./meshView";
+import { useDslStore } from "../../stores/dslStore";
+import { buildFEMMesh, estimateFEMTetCount } from "../../engine/mesh";
 
 // ---------------------------------------------------------------------------
 // Coordinate helpers
@@ -199,6 +206,20 @@ function AirboxWireframe({ ir }: { ir: ModelIR }) {
   );
 }
 
+function MeshLines({ positions, color }: { positions: Float32Array; color: string }) {
+  const geometry = useMemo(() => {
+    const g = new BufferGeometry();
+    g.setAttribute("position", new BufferAttribute(positions, 3));
+    return g;
+  }, [positions]);
+  useEffect(() => () => geometry.dispose(), [geometry]);
+  return (
+    <lineSegments geometry={geometry}>
+      <lineBasicMaterial color={color} transparent opacity={0.35} depthWrite={false} />
+    </lineSegments>
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Empty state
 // ---------------------------------------------------------------------------
@@ -225,6 +246,76 @@ interface ModelIRPreviewProps {
 export function ModelIRPreview({ ir, pattern }: ModelIRPreviewProps) {
   const theme = useUIStore((s) => s.theme);
   const bg = theme === "dark" ? "#0A0A0F" : "#E8E8ED";
+  const [meshMode, setMeshMode] = useState<"off" | "fdtd" | "fem">("off");
+  const fdtdControls = useDslStore((s) => s.fdtdControls);
+  const femSweep = useDslStore((s) => s.femSweep);
+  const [fdtdGrid, setFdtdGrid] = useState<FDTDGridPreview | null>(null);
+  const [meshError, setMeshError] = useState<string | null>(null);
+
+  // FDTD grid axes come from the Rust derivation itself (worker),
+  // using the current band/cell/port controls — the drawn mesh is
+  // the mesh a run would use.
+  useEffect(() => {
+    if (meshMode !== "fdtd" || !ir) return;
+    let cancelled = false;
+    const worker = new Worker(
+      new URL("../../engine/wasm/worker-fdtd.ts", import.meta.url),
+      { type: "module" },
+    );
+    worker.onmessage = (event: MessageEvent) => {
+      const data = event.data as { type: string; preview?: FDTDGridPreview; message?: string };
+      if (cancelled || data.type !== "grid_preview") return;
+      if (data.preview) setFdtdGrid(data.preview);
+      else setMeshError(data.message ?? "grid preview failed");
+      worker.terminate();
+    };
+    worker.onerror = () => {
+      if (!cancelled) setMeshError("grid preview worker failed");
+      worker.terminate();
+    };
+    worker.postMessage({
+      type: "fdtd_grid_preview",
+      id: "mesh-view",
+      request: {
+        model_ir: ir,
+        port_id: fdtdControls.portId || ir.ports[0]?.id,
+        cell_size_m: fdtdControls.cellMm !== 0 ? fdtdControls.cellMm / 1000 : undefined,
+        f_start_mhz: femSweep.start,
+        f_stop_mhz: femSweep.stop,
+        n_freq: 2,
+        steps: 1,
+      },
+    });
+    return () => {
+      cancelled = true;
+      worker.terminate();
+    };
+  }, [meshMode, ir, fdtdControls.cellMm, fdtdControls.portId, femSweep.start, femSweep.stop]);
+
+  const fdtdLines = useMemo(
+    () => (meshMode === "fdtd" && fdtdGrid ? fdtdGridLinePositions(fdtdGrid) : null),
+    [meshMode, fdtdGrid],
+  );
+
+  // FEM tets are built client-side (engine/mesh.ts), so edges can
+  // be drawn directly; estimate first and skip building huge meshes.
+  const femLines = useMemo(() => {
+    if (meshMode !== "fem" || !ir) return null;
+    try {
+      const tetCount = estimateFEMTetCount(ir, femSweep.mesh);
+      if (tetCount > 1_200_000) {
+        return { positions: null, note: `${tetCount.toLocaleString()} tets — too many to draw; coarsen FEM mesh size` };
+      }
+      const mesh = buildFEMMesh(ir, femSweep.mesh);
+      const drawn = tetEdgePositions(mesh.vertices, mesh.tetrahedra);
+      return {
+        positions: drawn.positions,
+        note: `${drawn.tetsTotal.toLocaleString()} tets (${drawn.tetsDrawn.toLocaleString()} drawn)`,
+      };
+    } catch (error) {
+      return { positions: null, note: error instanceof Error ? error.message : String(error) };
+    }
+  }, [meshMode, ir, femSweep.mesh]);
 
   // Centroid and scale for the pattern overlay, from the IR entity bounds.
   const { center, scale } = useMemo(() => {
@@ -274,6 +365,8 @@ export function ModelIRPreview({ ir, pattern }: ModelIRPreviewProps) {
         <axesHelper args={[0.05]} />
 
         {ir ? <MaterialsMap ir={ir} /> : <EmptyState />}
+        {fdtdLines && <MeshLines positions={fdtdLines.positions} color="#38BDF8" />}
+        {femLines?.positions && <MeshLines positions={femLines.positions} color="#F59E0B" />}
 
         {/* Far-field pattern overlay, centered on the antenna. */}
         {pattern && (
@@ -285,6 +378,36 @@ export function ModelIRPreview({ ir, pattern }: ModelIRPreviewProps) {
           />
         )}
       </Canvas>
+
+      {ir && (
+        <div className="absolute top-2 right-2 z-10 flex flex-col items-end gap-1">
+          <div className="flex rounded bg-surface/80 p-0.5" role="group" aria-label="Mesh view">
+            {(["off", "fdtd", "fem"] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                aria-pressed={meshMode === mode}
+                onClick={() => { setMeshMode(mode); setMeshError(null); }}
+                className={`rounded px-2 py-0.5 text-[10px] ${meshMode === mode ? "bg-accent text-white" : "text-text-secondary"}`}
+              >
+                {mode === "off" ? "Mesh off" : mode.toUpperCase()}
+              </button>
+            ))}
+          </div>
+          {meshMode === "fdtd" && (
+            <span className="rounded bg-surface/80 px-2 py-1 text-[10px] text-text-secondary">
+              {meshError
+                ? meshError
+                : fdtdGrid
+                  ? `${fdtdGrid.nx}×${fdtdGrid.ny}×${fdtdGrid.nz} = ${fdtdGrid.cells.toLocaleString()} cells${fdtdLines && fdtdLines.planesDrawn < fdtdLines.planesTotal ? ` (${fdtdLines.planesDrawn}/${fdtdLines.planesTotal} planes drawn)` : ""}`
+                  : "deriving grid…"}
+            </span>
+          )}
+          {meshMode === "fem" && femLines && (
+            <span className="rounded bg-surface/80 px-2 py-1 text-[10px] text-text-secondary">{femLines.note}</span>
+          )}
+        </div>
+      )}
 
       {pattern && (
         <div className="absolute bottom-2 right-2 z-10">

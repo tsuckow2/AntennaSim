@@ -55,6 +55,20 @@ export interface FDTDWorkerMessage {
   request: FDTDSimulationRequest;
 }
 
+/** Mesh-view request: derive the grid only, return its axes. */
+export interface FDTDGridPreviewMessage {
+  type: "fdtd_grid_preview";
+  id: string;
+  request: FDTDSimulationRequest;
+}
+
+export interface FDTDGridPreviewResponse {
+  type: "grid_preview";
+  id: string;
+  preview?: import("../../components/dsl/meshView").FDTDGridPreview;
+  message?: string;
+}
+
 export interface FDTDWorkerSuccess {
   type: "success";
   id: string;
@@ -134,6 +148,8 @@ export interface FDTDExports {
   ): number;
   /** Writes result ptr/len as u32s at outPtr/outLenPtr. */
   fdtd_session_result(handle: number, outPtr: number, outLenPtr: number): number;
+  /** Writes grid-preview JSON ptr/len as u32s at outPtr/outLenPtr. */
+  fdtd_session_grid_preview(handle: number, outPtr: number, outLenPtr: number): number;
   fdtd_session_free(handle: number): void;
   fdtd_solver_last_error_len(): number;
   fdtd_solver_last_error_copy(dst: number, cap: number): number;
@@ -173,6 +189,7 @@ const REQUIRED_EXPORTS = [
   "fdtd_session_import_probe",
   "fdtd_session_import_ntff",
   "fdtd_session_result",
+  "fdtd_session_grid_preview",
   "fdtd_session_free",
   "fdtd_solver_last_error_len",
   "fdtd_solver_last_error_copy",
@@ -821,8 +838,46 @@ export function shouldPostFdtdProgress(args: {
   return args.now - args.lastPostedAt >= FDTD_SNAPSHOT_INTERVAL_MS;
 }
 
-self.onmessage = async (event: MessageEvent<FDTDWorkerMessage>) => {
+/** Derive the grid for `request` and return its preview axes. */
+export async function gridPreview(
+  request: FDTDSimulationRequest,
+): Promise<import("../../components/dsl/meshView").FDTDGridPreview> {
+  const exports = await getModule();
+  const handle = createSession(exports, { ...request, steps: 1, n_freq: 2 });
+  try {
+    const parsed = readJsonViaSlots(exports, "grid preview", (outPtr, outLenPtr) =>
+      exports.fdtd_session_grid_preview(handle, outPtr, outLenPtr),
+    ) as { error?: unknown };
+    if (parsed && typeof parsed === "object" && "error" in parsed) {
+      throw new FDTDStagedError("solving", `FDTD grid preview error: ${String(parsed.error)}`);
+    }
+    return parsed as import("../../components/dsl/meshView").FDTDGridPreview;
+  } finally {
+    exports.fdtd_session_free(handle);
+  }
+}
+
+self.onmessage = async (
+  event: MessageEvent<FDTDWorkerMessage | FDTDGridPreviewMessage>,
+) => {
   const message = event.data;
+  if (message.type === "fdtd_grid_preview") {
+    try {
+      const preview = await gridPreview(message.request);
+      self.postMessage({
+        type: "grid_preview",
+        id: message.id,
+        preview,
+      } satisfies FDTDGridPreviewResponse);
+    } catch (error) {
+      self.postMessage({
+        type: "grid_preview",
+        id: message.id,
+        message: error instanceof Error ? error.message : String(error),
+      } satisfies FDTDGridPreviewResponse);
+    }
+    return;
+  }
   if (message.type !== "fdtd_simulate") return;
   let lastPostedAt = Number.NEGATIVE_INFINITY;
   let lastStage: FDTDStage | null = null;

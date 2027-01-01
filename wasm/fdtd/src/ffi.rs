@@ -362,6 +362,48 @@ pub extern "C" fn fdtd_session_gpu_describe(
     write_out_bytes(&bytes, out_ptr, out_len_ptr)
 }
 
+/// Serialize the session's grid preview as JSON (see
+/// [`Session::grid_preview_json`]): dims, cells, dt, and graded
+/// axis boundaries for the mesh view. Same out-slot conventions
+/// as [`fdtd_session_result`].
+///
+/// # Safety
+/// `handle` must be a live handle from [`fdtd_session_create`];
+/// `out_ptr` / `out_len_ptr` must be writable `u32` slots.
+#[no_mangle]
+pub extern "C" fn fdtd_session_grid_preview(
+    handle: *mut c_void,
+    out_ptr: *mut u32,
+    out_len_ptr: *mut u32,
+) -> i32 {
+    install_panic_hook();
+    if out_ptr.is_null() || out_len_ptr.is_null() {
+        set_last_error("null out-slot pointer");
+        return -1;
+    }
+    let outcome =
+        std::panic::catch_unwind(AssertUnwindSafe(|| match unsafe { session_mut(handle) } {
+            Some(session) => Ok(session.grid_preview_json().into_bytes()),
+            None => Err("null session handle".to_string()),
+        }));
+    let bytes = match outcome {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(e)) => {
+            set_last_error(&e);
+            error_json(&e)
+        }
+        Err(_) => {
+            let e = if LAST_ERROR_LEN.load(Ordering::SeqCst) == 0 {
+                "solver panicked during grid preview".to_string()
+            } else {
+                last_error_string()
+            };
+            error_json(&e)
+        }
+    };
+    write_out_bytes(&bytes, out_ptr, out_len_ptr)
+}
+
 /// Import a WebGPU probe record into the session (see
 /// [`Session::import_probe`]): `n_steps` samples of `stride` f32
 /// channels at `ptr`, channel 0 = terminal voltage, channel 1 =

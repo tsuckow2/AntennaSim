@@ -445,6 +445,21 @@ impl Session {
         self.sim.steps_done()
     }
 
+    /// JSON grid preview for the mesh view: dims, cell count, and
+    /// the graded axis boundary arrays (metres, absolute IR
+    /// coordinates) so the host can draw the actual Yee grid lines
+    /// without re-deriving the mesh in TypeScript.
+    pub fn grid_preview_json(&self) -> String {
+        let g = &self.sim.grid;
+        serde_json::json!({
+            "nx": g.nx, "ny": g.ny, "nz": g.nz,
+            "cells": self.cells,
+            "dt_s": self.dt_s,
+            "xb": g.xb, "yb": g.yb, "zb": g.zb,
+        })
+        .to_string()
+    }
+
     /// Import a probe record produced outside the CPU stepper (the
     /// WebGPU driver): `record` is `n` interleaved samples of
     /// `stride` f32 channels each, channel 0 = terminal voltage,

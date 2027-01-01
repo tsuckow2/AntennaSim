@@ -587,7 +587,33 @@ pub fn derive(
                         d_xy = d_xy.min(sheet_dim / 60.0);
                     }
                 } else if dims[2] > 0.0 {
-                    d_xy = d_xy.min(dims[2] / 6.0);
+                    // thick/6 xy is for a substrate CAVITY: dielectric
+                    // with conductor on BOTH z faces (Snyder patch over
+                    // ground), where xy resolution drives the cavity
+                    // resonance. A one-sided slab (air-gapped carrier:
+                    // patch on top, air below; ground board: copper on
+                    // top, air below) is not the cavity -- the gap is --
+                    // and thick/6 there refined the whole 177.8 mm
+                    // board to 0.267 mm xy (~54M cells) for no cavity
+                    // benefit. One-sided slabs get thick/2 (0.8 mm on
+                    // the 918.5 example, ~9x fewer xy cells); sheet/60
+                    // and lambda rules still apply on top.
+                    let tol = dims[2] * 0.01 + 1e-9;
+                    let conductor_on = |z_face: f64| {
+                        shapes.iter().any(|other| {
+                            if !mats[other.mat()].conductor {
+                                return false;
+                            }
+                            let (olo, ohi) = other.bounds();
+                            let overlaps_xy = olo[0] < hi[0] && ohi[0] > lo[0]
+                                && olo[1] < hi[1] && ohi[1] > lo[1];
+                            overlaps_xy
+                                && ((olo[2] - z_face).abs() <= tol
+                                    || (ohi[2] - z_face).abs() <= tol)
+                        })
+                    };
+                    let cavity = conductor_on(lo[2]) && conductor_on(hi[2]);
+                    d_xy = d_xy.min(dims[2] / if cavity { 6.0 } else { 2.0 });
                 }
             }
             // Substrate z resolution: thick/16. At thick/8 the
@@ -1256,6 +1282,30 @@ mod tests {
         );
         assert!(cells > 6_000_000, "cells {cells} not finer than the old mesh");
         assert!(cells < MAX_CELLS, "cells {cells} over cap");
+    }
+
+    #[test]
+    fn derive_one_sided_slab_skips_cavity_xy_rule() {
+        // Same substrate with the ground sheet removed: conductor on
+        // one face only, so thick/6 xy must not apply (thick/2) and
+        // the derived grid shrinks several-fold. The cavity model
+        // above keeps thick/6 (2027-01-01 mesh audit).
+        let cavity = derive(&snyder_model(), None, None, 1.8e9, 3.0e9, 0.2, None).expect("derive");
+        let mut m = snyder_model();
+        m.entities.retain(|e| e.id != "ground");
+        let one_sided = derive(&m, None, None, 1.8e9, 3.0e9, 0.2, None).expect("derive");
+        let cells = |d: &Derived| d.grid.nx as u64 * d.grid.ny as u64 * d.grid.nz as u64;
+        println!(
+            "cavity {} cells, one-sided {} cells",
+            cells(&cavity),
+            cells(&one_sided)
+        );
+        assert!(
+            cells(&one_sided) * 2 < cells(&cavity),
+            "one-sided {} vs cavity {}",
+            cells(&one_sided),
+            cells(&cavity)
+        );
     }
 
     #[test]

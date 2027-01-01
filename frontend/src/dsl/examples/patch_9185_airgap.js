@@ -53,9 +53,10 @@
 // (This replaces the old trimAllowance mm parameter.) The -x
 // edge and feed stay fixed.
 //
-// FDTD note: auto cell derives from the 1.6 mm carrier and
-// exceeds the cell cap on this large board; set Cell mm ~1.5-2
-// for FDTD runs (FEM uses the mesh hints as authored).
+// FDTD note: auto cell now derives xy from the one-sided-slab
+// rule (carrier thick/2 = 0.8 mm; the thick/6 cavity rule only
+// applies with conductor on both faces) and dz from thick/16.
+// Set Cell mm ~1.5-2 for a faster, coarser FDTD run.
 //
 // Parameter lengths are millimeters; ModelIR geometry is metres.
 function defineParams() {
@@ -189,10 +190,13 @@ function buildModel(params, api) {
           size: [0.003, 0.003, patchZ + carrierT],
           material: "copper",
         });
-        // Screw head on carrier top.
+        // Screw head on carrier top, sized to the standoff body so
+        // its faces align with the body's tensor planes (a 5.5 mm
+        // head forced extra global mesh planes 0.25 mm from the
+        // body faces; alignment saves ~7% of tets, 2027-01-01).
         api.box(`screwHead${n}`, {
           center: [x, y, patchZ + 0.0005],
-          size: [0.0055, 0.0055, 0.001],
+          size: [body, body, 0.001],
           material: "copper",
         });
       }
@@ -206,9 +210,13 @@ function buildModel(params, api) {
   });
 
   api.airbox({ padding_m: 0.08 });
+  // Carrier xy hint 12 mm (was 8): tensor planes are global, so the
+  // hint refined the whole domain slab; 12 mm is ~lambda/27 at
+  // 918.5 MHz and cuts the 40 mm-mesh tet count ~475k -> ~310k
+  // with the aligned screw heads (2027-01-01 mesh audit).
   api.refine({
     region: "carrier",
     max_size_m: 0.012,
-    max_size_by_axis_m: { x: 0.008, y: 0.008, z: carrierT },
+    max_size_by_axis_m: { x: 0.012, y: 0.012, z: carrierT },
   });
 }

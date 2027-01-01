@@ -69,10 +69,12 @@ describe("EXAMPLE_SCRIPTS", () => {
 
   it("airgap suggested FEM mesh is admitted by the desktop preflight", async () => {
     // Regression (2027-01-01): at the 15 mm default the airgap mesh
-    // estimates 911,214 tets and the desktop preflight (600k cap)
+    // estimates 669,414 tets and the desktop preflight (600k cap)
     // rejects the run outright. The example carries a 40 mm suggested
     // mesh; with the air grading parametric runs enable, that is
-    // 475,068 tets (530,334 ungraded) — admitted.
+    // 310,200 tets (373,014 ungraded) after the 2027-01-01 mesh
+    // audit (carrier xy hint 8->12 mm, screw heads aligned to the
+    // standoff bodies; was 475,068) — admitted.
     const airgap = EXAMPLE_SCRIPTS.find((e) => e.id === "patch_9185_airgap")!;
     expect(airgap.femMeshM).toBe(0.04);
     for (const example of EXAMPLE_SCRIPTS) {
@@ -90,11 +92,11 @@ describe("EXAMPLE_SCRIPTS", () => {
       mesh_size_m: airgap.femMeshM!,
       reference_impedance_ohms: 50,
     });
-    expect(estimateFEMTetCount(ir, 0.015, port)).toBe(911_214);
-    expect(estimateFEMTetCount(ir, airgap.femMeshM!, port)).toBe(530_334);
+    expect(estimateFEMTetCount(ir, 0.015, port)).toBe(669_414);
+    expect(estimateFEMTetCount(ir, airgap.femMeshM!, port)).toBe(373_014);
     expect(
       estimateFEMTetCount(ir, airgap.femMeshM!, port, { airGrading: {} }),
-    ).toBe(475_068);
+    ).toBe(310_200);
   });
 
   it("exampleForSource matches exact sources only", () => {

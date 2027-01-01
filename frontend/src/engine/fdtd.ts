@@ -72,6 +72,8 @@ export interface FDTDSimulationRequest {
    * lets the module auto-derive it from the geometry and band.
    */
   cell_size_m?: number;
+  /** Derived-grid cell cap (device-aware; worker fills when omitted). */
+  max_cells?: number;
   f_start_mhz: number;
   f_stop_mhz: number;
   /** Number of frequency points extracted from the ringdown. */
@@ -274,6 +276,12 @@ export function validateFDTDRequest(request: FDTDSimulationRequest): void {
     (!Number.isFinite(request.cell_size_m) || request.cell_size_m <= 0)
   ) {
     throw new Error("FDTD cell_size_m must be a positive finite number");
+  }
+  if (
+    request.max_cells !== undefined &&
+    (!Number.isInteger(request.max_cells) || request.max_cells <= 0)
+  ) {
+    throw new Error("FDTD max_cells must be a positive integer");
   }
   if (request.port_id !== undefined && request.port_id.length === 0) {
     throw new Error("FDTD port_id must be a non-empty string");

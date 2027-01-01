@@ -1,6 +1,7 @@
 import { buildFEMMesh, estimateFEMTetCount, FEM_ATTR_PORT_NEGATIVE, FEM_ATTR_PORT_POSITIVE } from "../mesh";
 import { adaptFEMFrequencyData, buildFEMCoaxRunConfig, buildFEMFrequencies, HCURL_CAPABILITIES, identifyFEMResonance, selectFEMPort, type FEMPointStatus, type FEMSimulationRequest, type FEMSimulationResult } from "../fem";
 import type { HcurlMtPackage, HcurlSolverModule } from "./hcurl-module";
+import { detectDevice, memoryBudgets, type DeviceInfo } from "../device";
 import { HCURL_ABI_VERSION, packHcurlPointRequest, unpackHcurlFarFieldBlob, unpackHcurlPointResponse } from "./hcurl-abi";
 
 export interface FEMWorkerMessage {
@@ -48,13 +49,14 @@ export class FEMWorkerFailure extends Error {
  * single-threaded build can grow toward the wasm32 4 GiB cap, so it
  * gets 500k (~1.6 GB).
  */
-export function browserTetBudget(threadCount: number): number {
-  return threadCount > 1 ? 250_000 : 500_000;
+export function browserTetBudget(threadCount: number, device: DeviceInfo = detectDevice()): number {
+  const budgets = memoryBudgets(device);
+  return threadCount > 1 ? budgets.femTetsThreaded : budgets.femTetsSingle;
 }
 
 /** Preflight rejection message, or null when the mesh fits the budget. */
-export function preflightTetCount(tetCount: number, threadCount: number): string | null {
-  const budget = browserTetBudget(threadCount);
+export function preflightTetCount(tetCount: number, threadCount: number, device?: DeviceInfo): string | null {
+  const budget = browserTetBudget(threadCount, device);
   if (tetCount <= budget) return null;
   return (
     `Mesh too large for this browser: ${tetCount.toLocaleString("en-US")} tetrahedra ` +
@@ -125,7 +127,15 @@ async function loadThreadedModule(): Promise<HcurlSolverModule> {
   const pkg = (await import(/* @vite-ignore */ `${base}wasm/hcurl_solver_mt.js`)) as unknown as HcurlMtPackage;
   // Pass the .wasm URL explicitly: the published glue file is renamed from
   // the wasm-pack default, so the glue's built-in filename is stale.
-  await pkg.default(`${base}wasm/hcurl_solver_mt_bg.wasm`);
+  // Raise the shared-memory ceiling on desktop (glue default is
+  // 16384 pages = 1 GiB); mobile keeps the default maximum.
+  const budgets = memoryBudgets(detectDevice());
+  const memory = new WebAssembly.Memory({
+    initial: 18,
+    maximum: budgets.femSharedMemoryMaxPages,
+    shared: true,
+  });
+  await pkg.default({ module_or_path: `${base}wasm/hcurl_solver_mt_bg.wasm`, memory });
   const threadCount = Math.max(1, navigator.hardwareConcurrency || 1);
   // Spawns the Rayon worker pool; must resolve before the first solve call.
   await pkg.initThreadPool(threadCount);

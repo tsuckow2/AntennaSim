@@ -36,6 +36,7 @@ import {
   type FDTDSimulationResult,
 } from "../fdtd";
 import { fdtdCappedRecordNote, planFdtdCpuRun } from "../fdtd-fallback";
+import { detectDevice, memoryBudgets } from "../device";
 import {
   acquireFdtdGpuDevice,
   FDTDGpuUnavailableError,
@@ -315,7 +316,11 @@ export interface FDTDSnapshotOptions {
  * Rust, whose request schema does not know it.
  */
 function createSession(exports: FDTDExports, request: FDTDSimulationRequest): number {
-  const { engine: _engine, allow_long_cpu_run: _allowLong, ...rustRequest } = request;
+  const { engine: _engine, allow_long_cpu_run: _allowLong, ...rest } = request;
+  const rustRequest = {
+    ...rest,
+    max_cells: rest.max_cells ?? memoryBudgets(detectDevice()).fdtdMaxCells,
+  };
   const requestBytes = new TextEncoder().encode(JSON.stringify(rustRequest));
   const reqPtr = exports.fdtd_solver_alloc(requestBytes.byteLength);
   if (!reqPtr) {

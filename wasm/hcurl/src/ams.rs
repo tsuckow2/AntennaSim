@@ -5,9 +5,22 @@
 //! BiCGSTAB needs ~10⁴ iterations on production meshes. AMS (Hiptmair–Xu)
 //! adds a coarse correction posed on the nodal (H¹) auxiliary space:
 //!
+//! The production cycle is multiplicative (Hiptmair–Xu sequencing):
+//! SGS smoother, coarse correction on the residual, SGS on the
+//! residual. The older additive form
+//!
 //! ```text
 //! M⁻¹ r = S⁻¹ r + G (Gᵀ A G)⁻¹ Gᵀ r
 //! ```
+//!
+//! applies smoother and coarse correction to the same residual,
+//! double-counting the gradient-space component; measured
+//! 2027-01-02 it needed 6,550 BiCGSTAB iters on the base airgap NT
+//! mesh vs 2,398 multiplicative, blew up (residual 5.7e4 @8000) on
+//! the refined hint8 mesh where multiplicative converged in 2,720,
+//! and needed 1,270 vs 474 iters on Snyder tensor-graded. The
+//! additive form remains available via
+//! [`AmsPreconditioner::multiplicative`] = false (diagnostics).
 //!
 //! where `S⁻¹` is one SGS sweep on the edge system, `G` is the discrete
 //! gradient (free-edge-DOFs × active nodes): the edge-DOF of ∇φ on the
@@ -49,7 +62,8 @@ const INNER_SWEEPS: u32 = 3;
 ///
 /// Built once per matrix via [`AmsPreconditioner::build`]; application is
 /// [`AmsPreconditioner::apply_correction`] (the SGS smoother part lives in
-/// `krylov::PreconditionerData`, applied additively by the caller).
+/// `krylov::PreconditionerData`, sequenced around the coarse correction
+/// by the caller — see `multiplicative`).
 #[derive(Debug, Clone)]
 pub struct AmsPreconditioner {
     /// Discrete gradient: free-edge-DOFs × active nodes.
@@ -73,6 +87,13 @@ pub struct AmsPreconditioner {
     /// (better for the outer Krylov method). Set to 0 to use inner
     /// BiCGSTAB instead.
     pub inner_sweeps: u32,
+    /// Multiplicative Hiptmair–Xu cycle (default true): SGS, coarse
+    /// correction on the residual `r − A·z`, SGS on the new residual.
+    /// False restores the older additive combination (smoother and
+    /// coarse correction both applied to the same residual), kept as
+    /// a diagnostic fallback — it double-counts the gradient-space
+    /// component and can diverge under refinement (see module docs).
+    pub multiplicative: bool,
 }
 
 impl AmsPreconditioner {
@@ -246,6 +267,7 @@ impl AmsPreconditioner {
             inner_tol: INNER_TOL,
             inner_max_iter: INNER_MAX_ITER,
             inner_sweeps: INNER_SWEEPS,
+            multiplicative: true,
         })
     }
 
@@ -345,10 +367,10 @@ impl AmsPreconditioner {
         .unwrap_or_else(|_| vec![Complex64::new(0.0, 0.0); self.node_count])
     }
 
-    /// Additive coarse correction: `z += G (Aₙ⁻¹ (Gᵀ r))`.
+    /// Coarse correction: `z += G (Aₙ⁻¹ (Gᵀ r))`.
     ///
-    /// The caller applies the SGS smoother into `z` first; this adds the
-    /// gradient-space correction on top.
+    /// The caller sequences this with the SGS smoother (multiplicative
+    /// cycle by default; see `multiplicative`).
     pub fn apply_correction(
         &self,
         r: &[Complex64],

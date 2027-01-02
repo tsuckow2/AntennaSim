@@ -36,9 +36,11 @@ pub enum Preconditioner {
     Jacobi,
     /// One symmetric sweep `M = (D+L)·D⁻¹·(D+U)` with the complex diagonal.
     Sgs,
-    /// Auxiliary-space Maxwell (Hiptmair–Xu): SGS smoother plus a coarse
-    /// correction on the discrete-gradient (nodal) auxiliary space. Carries
-    /// precomputed operator data; see [`crate::ams`].
+    /// Auxiliary-space Maxwell (Hiptmair–Xu): multiplicative cycle of
+    /// SGS smoother and coarse correction on the discrete-gradient
+    /// (nodal) auxiliary space (additive fallback via
+    /// `AmsPreconditioner::multiplicative`). Carries precomputed
+    /// operator data; see [`crate::ams`].
     Ams(AmsPreconditioner),
 }
 
@@ -96,6 +98,26 @@ pub(crate) struct PreconditionerData {
     inv_diag: Vec<Complex64>, // conj(D)/|D|², or 1 on tiny diagonal
 }
 
+/// Reused work buffers for [`PreconditionerData::apply`], allocated
+/// once per Krylov run: SGS forward sweep, AMS-cycle residual, and
+/// AMS-cycle smoother delta.
+#[derive(Debug, Clone)]
+pub(crate) struct PreconditionerScratch {
+    sgs: Vec<Complex64>,
+    residual: Vec<Complex64>,
+    delta: Vec<Complex64>,
+}
+
+impl PreconditionerScratch {
+    pub(crate) fn new(n: usize) -> Self {
+        Self {
+            sgs: vec![Complex64::new(0.0, 0.0); n],
+            residual: vec![Complex64::new(0.0, 0.0); n],
+            delta: vec![Complex64::new(0.0, 0.0); n],
+        }
+    }
+}
+
 impl PreconditionerData {
     pub(crate) fn new(matrix: &CsrMatrix) -> Self {
         let n = matrix.nrows();
@@ -115,14 +137,15 @@ impl PreconditionerData {
         Self { diag, inv_diag }
     }
 
-    /// `y = M⁻¹·x` into `out`, using `scratch` for the SGS forward sweep.
+    /// `y = M⁻¹·x` into `out`, reusing `scratch` buffers (no per-apply
+    /// allocation).
     fn apply(
         &self,
         matrix: &CsrMatrix,
         pre: &Preconditioner,
         x: &[Complex64],
         out: &mut [Complex64],
-        scratch: &mut [Complex64],
+        scratch: &mut PreconditionerScratch,
         budget: &Budget,
     ) -> Result<()> {
         match pre {
@@ -133,13 +156,44 @@ impl PreconditionerData {
                 }
             }
             Preconditioner::Sgs => {
-                self.sgs_apply(matrix, x, out, scratch);
+                self.sgs_apply(matrix, x, out, &mut scratch.sgs);
+            }
+            Preconditioner::Ams(ams) if !ams.multiplicative => {
+                // Additive fallback: smoother and coarse correction
+                // both applied to the same residual.
+                self.sgs_apply(matrix, x, out, &mut scratch.sgs);
+                ams.apply_correction(x, out, budget)?;
             }
             Preconditioner::Ams(ams) => {
-                // Additive AMS: pointwise smoother plus the coarse
-                // discrete-gradient correction.
-                self.sgs_apply(matrix, x, out, scratch);
-                ams.apply_correction(x, out, budget)?;
+                // Multiplicative Hiptmair–Xu cycle: SGS smoother,
+                // coarse discrete-gradient correction on the
+                // residual, SGS smoother on the new residual. The
+                // additive form double-counts the gradient-space
+                // component the smoother already partially handles
+                // (measured: airgap NT hint8 diverged additive,
+                // converged 2,720 iters multiplicative; Snyder
+                // tensor-graded 1,270 -> 474 iters).
+                self.sgs_apply(matrix, x, out, &mut scratch.sgs);
+                // residual = x - A·out
+                matrix.matvec_into(out, &mut scratch.residual);
+                for k in 0..matrix.nrows() {
+                    scratch.residual[k] = x[k] - scratch.residual[k];
+                }
+                ams.apply_correction(&scratch.residual, out, budget)?;
+                matrix.matvec_into(out, &mut scratch.residual);
+                for k in 0..matrix.nrows() {
+                    scratch.residual[k] = x[k] - scratch.residual[k];
+                }
+                // delta = SGS(residual); out += delta.
+                self.sgs_apply(
+                    matrix,
+                    &scratch.residual,
+                    &mut scratch.delta,
+                    &mut scratch.sgs,
+                );
+                for k in 0..matrix.nrows() {
+                    out[k] += scratch.delta[k];
+                }
             }
         }
         Ok(())
@@ -229,7 +283,7 @@ pub fn bicgstab(
     let mut t = vec![Complex64::new(0.0, 0.0); n];
     let mut z = vec![Complex64::new(0.0, 0.0); n];
     let mut ph = vec![Complex64::new(0.0, 0.0); n];
-    let mut scratch = vec![Complex64::new(0.0, 0.0); n];
+    let mut scratch = PreconditionerScratch::new(n);
 
     let mut rho: Complex64;
     let mut rho_prev = Complex64::new(1.0, 0.0);
@@ -401,7 +455,7 @@ pub fn gmres(
 
     let pre_data = PreconditionerData::new(matrix);
     let mut x = vec![Complex64::new(0.0, 0.0); n];
-    let mut scratch = vec![Complex64::new(0.0, 0.0); n];
+    let mut scratch = PreconditionerScratch::new(n);
     let mut av = vec![Complex64::new(0.0, 0.0); n];
     let mut w = vec![Complex64::new(0.0, 0.0); n];
 
@@ -818,7 +872,7 @@ mod tests {    use super::*;
         let pre = PreconditionerData::new(&a);
         let x = vec![c(3.0, 0.0), c(3.0, 0.0)];
         let mut out = vec![c(0.0, 0.0); 2];
-        let mut scratch = vec![c(0.0, 0.0); 2];
+        let mut scratch = PreconditionerScratch::new(2);
         pre.apply(
             &a,
             &Preconditioner::Sgs,

@@ -11,7 +11,9 @@
 //! cargo run --release --example fem_ams_diag -- <req> solve
 //! ```
 //!
-//! Env: `FEM_PRE=sgs|ams` (default `ams`), `FEM_INNER_SWEEPS=N`
+//! Env: `FEM_PRE=sgs|ams` (default `ams`), `FEM_AMS_ADDITIVE=1`
+//! (additive AMS fallback instead of the multiplicative cycle),
+//! `FEM_INNER_SWEEPS=N`
 //! (default 3, AMS only), `FEM_MAX_ITER=N` (default 2000),
 //! `FEM_TOL=e` (default 1e-7), `FEM_SOLVER=gmres|bicgstab` (default
 //! `bicgstab`), `FEM_GMRES_M=N` (default 30, GMRES restart),
@@ -54,11 +56,12 @@ use hcurl_fem::ams::AmsPreconditioner;
 use hcurl_fem::assembly::assemble_hcurl;
 use hcurl_fem::basis::TET_EDGES;
 use hcurl_fem::budget::Budget;
-use hcurl_fem::coax::{build_coax_rhs, find_port_faces};
+use hcurl_fem::coax::{build_coax_rhs, coax_vi, find_port_faces};
 use hcurl_fem::csr::CsrMatrix;
 use hcurl_fem::edge::build_edge_system;
 use hcurl_fem::krylov::{bicgstab, gmres, Preconditioner, DEFAULT_TOL};
 use hcurl_fem::mesh::Mesh;
+use hcurl_fem::port::reflection_coefficient;
 use num_complex::Complex64;
 use std::io::Write;
 use std::time::Instant;
@@ -204,6 +207,17 @@ fn main() {
             );
         }
         ams.inner_sweeps = inner_sweeps;
+        if std::env::var("FEM_AMS_ADDITIVE").is_ok() {
+            ams.multiplicative = false;
+        }
+        println!(
+            "AMS cycle: {}",
+            if ams.multiplicative {
+                "multiplicative"
+            } else {
+                "additive (FEM_AMS_ADDITIVE)"
+            }
+        );
         ams_opt = Some(ams);
     } else {
         println!("AMS build: skipped (pre={} does not need it)", pre_name);
@@ -266,6 +280,18 @@ fn main() {
         res.residual_norm,
         t.elapsed().as_secs_f64()
     );
+
+    // Zin / S11 at the solved iterate (meaningful only if converged).
+    if let Ok((v_ref, i_ref)) = coax_vi(&mesh, &sys, &cp, &res.x, frequency_hz) {
+        let zin = v_ref / i_ref;
+        let s11 = reflection_coefficient(zin, 50.0);
+        println!(
+            "Zin = {:.4} {:+.4}j ohm  S11 = {:.2} dB",
+            zin.re,
+            zin.im,
+            20.0 * s11.norm().log10()
+        );
+    }
 
     // Dumps for the round-22 residual-mode analysis: the TRUE residual
     // r = b - A·x (one matvec; never the solver recurrence) and the

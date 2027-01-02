@@ -82,6 +82,7 @@ fn main() {
         steps: preset_steps,
         cfl: None,
         far_field: None,
+        max_cells: None,
     };
     // SKIP_PRESET=1: model-IR only, steps taken as model steps
     // directly (CPU stepping is ~5 steps/s at this mesh, so the
@@ -107,6 +108,7 @@ fn main() {
         steps: 1,
         cfl: None,
         far_field: None,
+        max_cells: None,
     };
     let probe = Session::new(&probe_req).expect("probe session");
     let model_steps = match &preset {

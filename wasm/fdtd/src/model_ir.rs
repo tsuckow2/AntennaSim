@@ -598,6 +598,18 @@ pub fn derive(
                     // benefit. One-sided slabs get thick/2 (0.8 mm on
                     // the 918.5 example, ~9x fewer xy cells); sheet/60
                     // and lambda rules still apply on top.
+                    //
+                    // The conductor must cover a meaningful fraction
+                    // (>=1%) of the dielectric face: any-overlap
+                    // misclassified the airgap ground board, whose
+                    // bottom face coincides with the M3 screw shaft's
+                    // bottom (9 mm^2 of 31,613 mm^2 = 0.03%), as a
+                    // cavity -- auto derivation gave d_xy = thick/6
+                    // = 0.267 mm and 156.7M cells (over the desktop
+                    // cap) instead of the intended 0.8 mm / 18.68M.
+                    // Real cavity faces are far above the threshold
+                    // (Snyder patch 1,060/10,323 = 10.3%, ground
+                    // 100%), so Snyder derivation is unchanged.
                     let tol = dims[2] * 0.01 + 1e-9;
                     let conductor_on = |z_face: f64| {
                         shapes.iter().any(|other| {
@@ -605,9 +617,11 @@ pub fn derive(
                                 return false;
                             }
                             let (olo, ohi) = other.bounds();
-                            let overlaps_xy = olo[0] < hi[0] && ohi[0] > lo[0]
-                                && olo[1] < hi[1] && ohi[1] > lo[1];
-                            overlaps_xy
+                            let ox = ohi[0].min(hi[0]) - olo[0].max(lo[0]);
+                            let oy = ohi[1].min(hi[1]) - olo[1].max(lo[1]);
+                            ox > 0.0
+                                && oy > 0.0
+                                && ox * oy >= 0.01 * dims[0] * dims[1]
                                 && ((olo[2] - z_face).abs() <= tol
                                     || (ohi[2] - z_face).abs() <= tol)
                         })
@@ -1305,6 +1319,50 @@ mod tests {
             "one-sided {} vs cavity {}",
             cells(&one_sided),
             cells(&cavity)
+        );
+
+        // Regression (2027-01-02): a small screw shaft whose bottom
+        // face coincides with the slab's bottom face must not turn a
+        // one-sided slab into a cavity. On the 918.5 airgap example
+        // the M3 shaft (9 mm^2 on a 31,613 mm^2 board face, 0.03%)
+        // did exactly that under the any-overlap rule: auto d_xy
+        // collapsed to thick/6 = 0.267 mm, 156.7M cells over cap,
+        // instead of 0.8 mm / 18.68M. conductor_on now requires
+        // >=1% face coverage; the Snyder patch face (10.3%) and
+        // ground (100%) stay cavities, as `cavity` above proves.
+        let mut m = snyder_model();
+        m.entities.retain(|e| e.id != "ground");
+        // 3x3 mm shaft, bottom flush with substrate bottom (z=0),
+        // footprint 9 mm^2 = 0.09% of the 101.6x101.6 mm face.
+        // Kept inside the slab's z-range so only the cavity
+        // classification (not fine-region extent) can move the grid.
+        m.entities.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "screw", "kind": "box",
+                "center": [0.03, 0.03, 0.0007875],
+                "size": [0.003, 0.003, 0.001575],
+                "material": "copper"
+            }))
+            .expect("screw entity json"),
+        );
+        let screwed = derive(&m, None, None, 1.8e9, 3.0e9, 0.2, None).expect("derive");
+        println!(
+            "one-sided+screw {} cells (one-sided {}, cavity {})",
+            cells(&screwed),
+            cells(&one_sided),
+            cells(&cavity)
+        );
+        assert!(
+            cells(&screwed) * 2 < cells(&cavity),
+            "screw shaft made a cavity: {} vs cavity {}",
+            cells(&screwed),
+            cells(&cavity)
+        );
+        assert!(
+            cells(&screwed) < cells(&one_sided) * 3 / 2,
+            "screw shaft refined the grid: {} vs one-sided {}",
+            cells(&screwed),
+            cells(&one_sided)
         );
     }
 
